@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=KeyTurn
+Comment=Fix selected text typed with the wrong keyboard layout
+Exec=keyturn
+Icon=input-keyboard
+Categories=Utility;Accessibility;
+Terminal=false

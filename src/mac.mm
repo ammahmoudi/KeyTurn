@@ -1,0 +1,571 @@
+#import <Cocoa/Cocoa.h>
+#import <Carbon/Carbon.h>
+#import <ApplicationServices/ApplicationServices.h>
+
+#include "layout.hpp"
+
+#include <iterator>
+
+namespace {
+constexpr UInt32 signature = 0x4b54726e; // KTrn
+constexpr UInt32 modifiers[] = {controlKey | optionKey, controlKey | shiftKey, cmdKey | optionKey,
+                                cmdKey | shiftKey, controlKey | cmdKey, controlKey | optionKey | shiftKey};
+constexpr UInt32 letters[] = {
+    kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G,
+    kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N,
+    kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U,
+    kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z
+};
+
+NSString *sourceProperty(id source, CFStringRef key) {
+    return (__bridge NSString *)TISGetInputSourceProperty((__bridge TISInputSourceRef)source, key);
+}
+
+const UCKeyboardLayout *keyboardData(id source) {
+    auto data = static_cast<CFDataRef>(TISGetInputSourceProperty((__bridge TISInputSourceRef)source,
+                                                                 kTISPropertyUnicodeKeyLayoutData));
+    return data ? reinterpret_cast<const UCKeyboardLayout *>(CFDataGetBytePtr(data)) : nullptr;
+}
+
+struct Commands {
+    CGKeyCode copy = kVK_ANSI_C;
+    CGKeyCode paste = kVK_ANSI_V;
+};
+
+void mapKeyboard(const UCKeyboardLayout *data, UInt32 keyboardType, keyturn::Layout& layout, Commands& commands) {
+    constexpr UInt32 layers[] = {0, shiftKey, optionKey, shiftKey | optionKey, cmdKey};
+    for (UInt16 key = 0; key <= kVK_JIS_Underscore; ++key) {
+        if (key == kVK_Return || key == kVK_Tab || key == kVK_Space ||
+            (key > kVK_ANSI_Grave && key < kVK_JIS_Yen)) continue;
+        for (size_t layer = 0; layer < std::size(layers); ++layer) {
+            UInt32 dead = 0;
+            UniChar text[16];
+            UniCharCount length = 0;
+            if (UCKeyTranslate(data, key, kUCKeyActionDown, layers[layer] >> 8, keyboardType,
+                               0, &dead, std::size(text), &length, text) != noErr || dead || !length) continue;
+            if (layers[layer] == cmdKey) {
+                // Command shortcuts need not be at the US positions (e.g. Dvorak).
+                if (length == 1 && text[0] == 'c') commands.copy = key;
+                if (length == 1 && text[0] == 'v') commands.paste = key;
+                continue;
+            }
+            bool printable = true;
+            for (UniCharCount i = 0; i < length; ++i) {
+                if ([NSCharacterSet.controlCharacterSet characterIsMember:text[i]] ||
+                    [NSCharacterSet.whitespaceAndNewlineCharacterSet characterIsMember:text[i]]) {
+                    printable = false;
+                    break;
+                }
+            }
+            if (printable) layout.keys[layer * 128 + key].assign(text, text + length);
+        }
+    }
+}
+
+bool modifiersDown() {
+    return CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) &
+           (kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand | kCGEventFlagMaskShift);
+}
+
+bool sendCommand(pid_t pid, CGKeyCode key) {
+    CGEventRef down = CGEventCreateKeyboardEvent(nullptr, key, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(nullptr, key, false);
+    const bool ready = down && up;
+    if (ready) {
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetFlags(up, kCGEventFlagMaskCommand);
+        CGEventPostToPid(pid, down);
+        CGEventPostToPid(pid, up);
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    return ready;
+}
+
+id attribute(AXUIElementRef element, CFStringRef name) {
+    CFTypeRef value = nullptr;
+    if (AXUIElementCopyAttributeValue(element, name, &value) != kAXErrorSuccess) return nil;
+    return CFBridgingRelease(value);
+}
+
+id focusedField(pid_t pid) {
+    if (pid <= 0 || NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return nil;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(app, 0.3f);
+    id field = attribute(app, kAXFocusedUIElementAttribute);
+    CFRelease(app);
+    if (field) AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)field, 0.3f);
+    return field;
+}
+
+NSString *selectedText(id field) {
+    if (!field) return nil;
+    id text = attribute((__bridge AXUIElementRef)field, kAXSelectedTextAttribute);
+    return [text isKindOfClass:NSString.class] ? text : nil;
+}
+
+bool selectedRange(id field, CFRange& range) {
+    id value = attribute((__bridge AXUIElementRef)field, kAXSelectedTextRangeAttribute);
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == AXValueGetTypeID() &&
+           AXValueGetValue((__bridge AXValueRef)value, kAXValueTypeCFRange, &range);
+}
+
+// Pasteboard items from another owner expire on Copy. Materialize all representations first.
+NSArray<NSPasteboardItem *> *snapshot(NSPasteboard *board) {
+    NSArray<NSPasteboardItem *> *items = board.pasteboardItems;
+    if (!items) return nil;
+    NSMutableArray *saved = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSPasteboardItem *item in items) {
+        NSPasteboardItem *clone = [NSPasteboardItem new];
+        for (NSPasteboardType type in item.types) {
+            NSData *data = [item dataForType:type];
+            if (!data || ![clone setData:data forType:type]) return nil;
+        }
+        [saved addObject:clone];
+    }
+    return saved;
+}
+
+void after(int milliseconds, dispatch_block_t action) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, milliseconds * NSEC_PER_MSEC), dispatch_get_main_queue(), action);
+}
+
+NSTextField *paragraph() {
+    NSTextField *label = [NSTextField wrappingLabelWithString:@""];
+    label.preferredMaxLayoutWidth = 390;
+    [label.widthAnchor constraintEqualToConstant:390].active = YES;
+    return label;
+}
+
+NSStackView *row(NSArray<NSView *> *views) {
+    NSStackView *stack = [NSStackView stackViewWithViews:views];
+    stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    stack.alignment = NSLayoutAttributeCenterY;
+    stack.spacing = 8;
+    return stack;
+}
+} // namespace
+
+@interface KeyTurnDelegate : NSObject <NSApplicationDelegate>
+- (void)hotKeyPressed:(BOOL)pressed;
+@end
+
+static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context) {
+    EventHotKeyID keyID{};
+    if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, nullptr, sizeof keyID,
+                          nullptr, &keyID) != noErr || keyID.signature != signature) return eventNotHandledErr;
+    [(__bridge KeyTurnDelegate *)context hotKeyPressed:GetEventKind(event) == kEventHotKeyPressed];
+    return noErr;
+}
+
+@implementation KeyTurnDelegate {
+    NSStatusItem *_item;
+    NSMenuItem *_menuStatus;
+    NSString *_message;
+    NSWindow *_window;
+    NSPopUpButton *_modifierPicker, *_letterPicker;
+    NSButton *_clipboardOnly, *_permission;
+    NSTextField *_instructions, *_layoutNames, *_status;
+    EventHotKeyRef _hotKey;
+    EventHandlerRef _handler;
+    NSInteger _modifier, _letter;
+    NSArray *_sources;
+    std::vector<keyturn::Layout> _layouts;
+    std::vector<Commands> _commands;
+    UInt32 _keyboardType;
+    BOOL _reloadPending, _held, _busy;
+
+    // Only one conversion can own the clipboard at a time.
+    BOOL _manual;
+    size_t _active;
+    pid_t _pid;
+    id _field;
+    NSString *_selection;
+    CFRange _range;
+    BOOL _hasRange;
+    NSArray<NSPasteboardItem *> *_saved;
+    NSInteger _beforeCopy, _ownedChange;
+    NSTimeInterval _deadline;
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    _item.button.image = [NSImage imageWithSystemSymbolName:@"keyboard" accessibilityDescription:@"KeyTurn"];
+    _item.button.toolTip = @"KeyTurn";
+    NSMenu *menu = [NSMenu new];
+    _menuStatus = [menu addItemWithTitle:@"KeyTurn" action:nullptr keyEquivalent:@""];
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"KeyTurn Settings…" action:@selector(showSettings:) keyEquivalent:@","].target = self;
+    [menu addItemWithTitle:@"Quit KeyTurn" action:@selector(terminate:) keyEquivalent:@"q"].target = NSApp;
+    _item.menu = menu;
+
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults registerDefaults:@{@"letter": @10}];
+    _modifier = [defaults integerForKey:@"modifier"];
+    _letter = [defaults integerForKey:@"letter"];
+    if (static_cast<size_t>(_modifier) >= std::size(modifiers)) _modifier = 0;
+    if (static_cast<size_t>(_letter) >= std::size(letters)) _letter = 10;
+    [self buildSettings];
+    [self loadLayouts];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(layoutsChanged:)
+        name:(__bridge NSString *)kTISNotifyEnabledKeyboardInputSourcesChanged object:nil];
+    const EventTypeSpec events[] = {{kEventClassKeyboard, kEventHotKeyPressed},
+                                    {kEventClassKeyboard, kEventHotKeyReleased}};
+    InstallApplicationEventHandler(handleHotKey, std::size(events), events, (__bridge void *)self, &_handler);
+    [self changeShortcut:nil];
+    if (![defaults boolForKey:@"shownSettings"] && ![NSProcessInfo.processInfo.arguments containsObject:@"--background"])
+        [self showSettings:nil];
+}
+
+- (void)buildSettings {
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 438, 320)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:YES];
+    _window.title = @"KeyTurn Settings";
+    _window.releasedWhenClosed = NO;
+    _modifierPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [_modifierPicker addItemsWithTitles:@[@"Control + Option", @"Control + Shift", @"Command + Option",
+                                           @"Command + Shift", @"Control + Command", @"Control + Option + Shift"]];
+    [_modifierPicker selectItemAtIndex:_modifier];
+    _modifierPicker.accessibilityLabel = @"Shortcut modifiers";
+    _letterPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    for (char c = 'A'; c <= 'Z'; ++c) [_letterPicker addItemWithTitle:[NSString stringWithFormat:@"%c", c]];
+    [_letterPicker selectItemAtIndex:_letter];
+    _letterPicker.accessibilityLabel = @"Shortcut key, US keyboard position";
+    for (NSPopUpButton *picker in @[_modifierPicker, _letterPicker]) {
+        picker.target = self;
+        picker.action = @selector(changeShortcut:);
+    }
+    NSTextField *shortcut = [NSTextField labelWithString:@"Global shortcut"];
+    shortcut.font = [NSFont boldSystemFontOfSize:13];
+    NSTextField *hint = [NSTextField labelWithString:@"Key positions follow the US keyboard."];
+    hint.textColor = NSColor.secondaryLabelColor;
+    hint.font = [NSFont systemFontOfSize:12];
+    _clipboardOnly = [NSButton checkboxWithTitle:@"Clipboard only" target:self action:@selector(changeMode:)];
+    _clipboardOnly.state = [NSUserDefaults.standardUserDefaults boolForKey:@"clipboardOnly"]
+                          ? NSControlStateValueOn : NSControlStateValueOff;
+    _instructions = paragraph();
+    _permission = [NSButton buttonWithTitle:@"Allow Accessibility…" target:self action:@selector(requestAccess:)];
+    NSTextField *layouts = [NSTextField labelWithString:@"Keyboard layouts"];
+    layouts.font = [NSFont boldSystemFontOfSize:13];
+    NSButton *keyboard = [NSButton buttonWithTitle:@"Keyboard Settings…" target:self action:@selector(openKeyboard:)];
+    _layoutNames = paragraph();
+    NSBox *divider = [NSBox new];
+    divider.boxType = NSBoxSeparator;
+    [divider.widthAnchor constraintEqualToConstant:390].active = YES;
+    _status = paragraph();
+    NSButton *done = [NSButton buttonWithTitle:@"Done" target:_window action:@selector(performClose:)];
+    done.keyEquivalent = @"\r";
+    NSStackView *stack = [NSStackView stackViewWithViews:@[
+        row(@[shortcut, _modifierPicker, _letterPicker]), hint, _clipboardOnly, _instructions, _permission,
+        row(@[layouts, keyboard]), _layoutNames, divider, _status, done]];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 10;
+    stack.edgeInsets = NSEdgeInsetsMake(20, 24, 20, 24);
+    [stack setCustomSpacing:18 afterView:hint];
+    [stack setCustomSpacing:18 afterView:_layoutNames];
+    _window.contentView = stack;
+}
+
+- (void)showSettings:(id)sender {
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"shownSettings"];
+    [self refreshSettings];
+    if (!_window.visible) [_window center];
+    [NSApp activateIgnoringOtherApps:YES];
+    [_window makeKeyAndOrderFront:nil];
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    [self showSettings:nil];
+    return YES;
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    [self refreshSettings];
+}
+
+- (void)requestAccess:(id)sender {
+    NSDictionary *prompt = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+    if (!AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)prompt)) {
+        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:
+            @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+    }
+    [self refreshSettings];
+}
+
+- (void)openKeyboard:(id)sender {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.keyboard"]];
+}
+
+- (void)changeMode:(id)sender {
+    [NSUserDefaults.standardUserDefaults setBool:_clipboardOnly.state == NSControlStateValueOn forKey:@"clipboardOnly"];
+    [self setStatus:nil];
+}
+
+- (void)changeShortcut:(id)sender {
+    const NSInteger modifier = _modifierPicker.indexOfSelectedItem;
+    const NSInteger letter = _letterPicker.indexOfSelectedItem;
+    if (_hotKey && modifier == _modifier && letter == _letter) return;
+    EventHotKeyRef replacement = nullptr;
+    if (!_handler || RegisterEventHotKey(letters[letter], modifiers[modifier], {signature, 1},
+        GetApplicationEventTarget(), kEventHotKeyExclusive, &replacement) != noErr) {
+        [_modifierPicker selectItemAtIndex:_modifier];
+        [_letterPicker selectItemAtIndex:_letter];
+        [self setStatus:_hotKey ? @"Shortcut unavailable. Your previous shortcut is still active." : nil];
+        return;
+    }
+    if (_hotKey) UnregisterEventHotKey(_hotKey);
+    _hotKey = replacement;
+    _held = NO;
+    _modifier = modifier;
+    _letter = letter;
+    [NSUserDefaults.standardUserDefaults setInteger:modifier forKey:@"modifier"];
+    [NSUserDefaults.standardUserDefaults setInteger:letter forKey:@"letter"];
+    [self setStatus:nil];
+}
+
+- (void)setStatus:(NSString *)message {
+    _message = message;
+    [self refreshSettings];
+}
+
+- (void)refreshSettings {
+    BOOL manual = _clipboardOnly.state == NSControlStateValueOn;
+    _permission.hidden = manual || AXIsProcessTrusted();
+    NSString *shortcut = [NSString stringWithFormat:@"%@ + %@", _modifierPicker.titleOfSelectedItem,
+                                                     _letterPicker.titleOfSelectedItem];
+    _instructions.stringValue = [NSString stringWithFormat:manual
+        ? @"Copy text, press %@, then paste the corrected plain text yourself. No Accessibility access needed."
+        : @"Select text in an editable field, press %@ and release the keys. KeyTurn copies and replaces the selection as plain text.", shortcut];
+    NSString *message = _message;
+    if (!_hotKey) message = @"Shortcut unavailable. Choose a different combination.";
+    else if (_layouts.size() < 2) message = @"Add at least two keyboard layouts in Keyboard Settings. Input methods are not supported.";
+    else if (!_permission.hidden) message = @"Allow KeyTurn in Accessibility to send Copy and Paste, or use Clipboard only.";
+    _menuStatus.title = message.length ? message : [@"Ready: " stringByAppendingString:shortcut];
+    _status.stringValue = _menuStatus.title;
+    [_window setContentSize:_window.contentView.fittingSize];
+}
+
+- (void)layoutsChanged:(NSNotification *)notification {
+    if (_busy) _reloadPending = YES;
+    else {
+        [self loadLayouts];
+        [self setStatus:nil];
+    }
+}
+
+- (void)loadLayouts {
+    NSDictionary *filter = @{(__bridge NSString *)kTISPropertyInputSourceType: (__bridge NSString *)kTISTypeKeyboardLayout,
+                             (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @YES};
+    NSArray *enabled = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false));
+    NSMutableArray *sources = [NSMutableArray array];
+    NSMutableArray *names = [NSMutableArray array];
+    _layouts.clear();
+    _commands.clear();
+    _layouts.reserve(enabled.count);
+    _commands.reserve(enabled.count);
+    _keyboardType = LMGetKbdType();
+    for (id source in enabled) {
+        auto data = keyboardData(source);
+        if (!data) continue;
+        [sources addObject:source];
+        [names addObject:sourceProperty(source, kTISPropertyLocalizedName)];
+        mapKeyboard(data, _keyboardType, _layouts.emplace_back(), _commands.emplace_back());
+    }
+    _sources = sources;
+    _layoutNames.stringValue = names.count ? [names componentsJoinedByString:@" → "] : @"No supported layouts";
+    _reloadPending = NO;
+}
+
+- (size_t)activeLayout {
+    id current = CFBridgingRelease(TISCopyCurrentKeyboardInputSource());
+    if (current) {
+        NSString *identifier = sourceProperty(current, kTISPropertyInputSourceID);
+        for (size_t i = 0; i < _sources.count; ++i)
+            if ([identifier isEqualToString:sourceProperty(_sources[i], kTISPropertyInputSourceID)]) return i;
+    }
+    return NSNotFound;
+}
+
+- (BOOL)sameSelection {
+    id field = focusedField(_pid);
+    CFRange range;
+    return field && CFEqual((__bridge CFTypeRef)_field, (__bridge CFTypeRef)field) &&
+           (!_hasRange || (selectedRange(field, range) && range.location == _range.location &&
+                           range.length == _range.length)) &&
+           [_selection isEqualToString:selectedText(field)] &&
+           NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == _pid;
+}
+
+- (BOOL)restoreClipboard {
+    NSPasteboard *board = NSPasteboard.generalPasteboard;
+    if (!_saved || board.changeCount != _ownedChange) return YES;
+    [board clearContents];
+    return !_saved.count || [board writeObjects:_saved];
+}
+
+- (void)finish:(NSString *)message {
+    if (![self restoreClipboard]) message = @"Could not restore the previous clipboard.";
+    _saved = nil;
+    _field = nil;
+    _selection = nil;
+    _busy = NO;
+    if (_reloadPending) [self loadLayouts];
+    [self setStatus:message];
+}
+
+- (void)hotKeyPressed:(BOOL)pressed {
+    if (_held == pressed) return;
+    _held = pressed;
+    if (!pressed || _busy) return;
+    if (LMGetKbdType() != _keyboardType) [self loadLayouts];
+    _manual = _clipboardOnly.state == NSControlStateValueOn;
+    if (_layouts.size() < 2 || (!_manual && !AXIsProcessTrusted())) {
+        [self setStatus:nil];
+        NSBeep();
+        return;
+    }
+    _active = [self activeLayout];
+    if (_active == NSNotFound) {
+        [self setStatus:@"Switch to a standard keyboard layout first."];
+        return;
+    }
+    _busy = YES;
+    _ownedChange = -1;
+    _pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if (!_manual) {
+        _field = focusedField(_pid);
+        _selection = selectedText(_field);
+        _hasRange = _field && selectedRange(_field, _range);
+        if (!_selection.length || (_hasRange && _range.length <= 0)) {
+            [self finish:@"No accessible selection. Select text first or use Clipboard only."];
+            return;
+        }
+    }
+    _deadline = NSProcessInfo.processInfo.systemUptime + 2.0;
+    [self awaitRelease];
+}
+
+- (void)awaitRelease {
+    if (NSProcessInfo.processInfo.systemUptime >= _deadline) {
+        _held = NO;
+        [self finish:@"Release the shortcut keys sooner and try again."];
+        return;
+    }
+    if (_held || modifiersDown()) {
+        after(12, ^{ [self awaitRelease]; });
+        return;
+    }
+    NSPasteboard *board = NSPasteboard.generalPasteboard;
+    _beforeCopy = board.changeCount;
+    if (_manual) {
+        [self convertText:[board stringForType:NSPasteboardTypeString] change:_beforeCopy];
+        return;
+    }
+    _saved = snapshot(board);
+    if (!_saved) {
+        [self finish:@"Cannot save this clipboard. Try Clipboard only."];
+        return;
+    }
+    if (![self sameSelection] || _active != [self activeLayout] || _reloadPending || modifiersDown() ||
+        _beforeCopy != board.changeCount || !sendCommand(_pid, _commands[_active].copy)) {
+        [self finish:@"Copy cancelled. Keep the same text selected and try again."];
+        return;
+    }
+    _deadline = NSProcessInfo.processInfo.systemUptime + 0.8;
+    after(15, ^{ [self awaitCopy]; });
+}
+
+- (void)awaitCopy {
+    NSPasteboard *board = NSPasteboard.generalPasteboard;
+    NSInteger change = board.changeCount;
+    if (change != _beforeCopy) {
+        NSString *text = [board stringForType:NSPasteboardTypeString];
+        if (text) {
+            if (![_selection isEqualToString:text] || board.changeCount != change) {
+                [self finish:@"Clipboard did not match the selection. Nothing was pasted."];
+                return;
+            }
+            _ownedChange = change;
+            [self convertText:text change:change];
+            return;
+        }
+    }
+    if (NSProcessInfo.processInfo.systemUptime >= _deadline) {
+        [self finish:@"No fresh text from Copy. Try Clipboard only."];
+        return;
+    }
+    after(15, ^{ [self awaitCopy]; });
+}
+
+- (void)convertText:(NSString *)text change:(NSInteger)change {
+    if (!text.length) {
+        [self finish:@"Copy some text first."];
+        return;
+    }
+    std::u16string input(text.length, 0);
+    [text getCharacters:reinterpret_cast<unichar *>(input.data()) range:NSMakeRange(0, text.length)];
+    const auto result = keyturn::convert(input, _layouts, _active);
+    NSPasteboard *board = NSPasteboard.generalPasteboard;
+    if (_reloadPending || [self activeLayout] != _active || (!_manual && ![self sameSelection]) ||
+        modifiersDown() || board.changeCount != change) {
+        [self finish:@"Selection, keyboard or clipboard changed. Nothing was pasted."];
+        return;
+    }
+    BOOL changed = input != result.text;
+    if (changed) {
+        NSString *replacement = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar *>(result.text.data())
+                                                            length:result.text.size()];
+        _ownedChange = [board declareTypes:@[NSPasteboardTypeString] owner:nil];
+        if (![board setString:replacement forType:NSPasteboardTypeString] || board.changeCount != _ownedChange) {
+            if (_manual && board.changeCount == _ownedChange) [board setString:text forType:NSPasteboardTypeString];
+            [self finish:@"Could not update the clipboard."];
+            return;
+        }
+        if (!_manual && (![self sameSelection] || [self activeLayout] != _active || _reloadPending ||
+                         modifiersDown() || board.changeCount != _ownedChange ||
+                         !sendCommand(_pid, _commands[_active].paste))) {
+            [self finish:@"Paste cancelled. Keep the same text selected and try again."];
+            return;
+        }
+    }
+    const size_t target = result.target;
+    if (_manual || !changed) {
+        [self switchTo:target changed:changed];
+    } else {
+        // Let the target handle Command-V with the original keyboard layout first.
+        after(90, ^{ [self switchTo:target changed:YES]; });
+    }
+}
+
+- (void)switchTo:(size_t)target changed:(BOOL)changed {
+    id source = _sources[target];
+    NSString *message;
+    if (_reloadPending || _pid != NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier ||
+        [self activeLayout] != _active || TISSelectInputSource((__bridge TISInputSourceRef)source) != noErr) {
+        message = @"Could not switch the keyboard layout.";
+    } else {
+        NSString *action = !changed ? @"Text unchanged" : (_manual ? @"Ready to paste" : @"Paste sent");
+        message = [NSString stringWithFormat:@"%@ · %@", action, sourceProperty(source, kTISPropertyLocalizedName)];
+    }
+    if (_manual || !changed) [self finish:message];
+    else after(260, ^{ [self finish:message]; });
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    [self restoreClipboard];
+    if (_hotKey) UnregisterEventHotKey(_hotKey);
+    if (_handler) RemoveEventHandler(_handler);
+    [NSDistributedNotificationCenter.defaultCenter removeObserver:self];
+}
+@end
+
+int main() {
+    @autoreleasepool {
+        NSApplication *app = NSApplication.sharedApplication;
+        __attribute__((objc_precise_lifetime)) KeyTurnDelegate *delegate = [KeyTurnDelegate new];
+        app.delegate = delegate;
+        [app run];
+    }
+    return 0;
+}
