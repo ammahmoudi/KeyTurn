@@ -2,7 +2,7 @@
 
 **Fix text typed with the wrong keyboard layout.** Leave the cursor after the word, press the shortcut, and keep typing in the corrected layout.
 
-[Download builds](https://github.com/ammahmoudi/KeyTurn/actions/workflows/build.yml) · [Performance](#performance) · [Build from source](#build-from-source) · Created by [Amirhossein Mahmoudi](https://mamood.ir)
+[Download the latest release](https://github.com/ammahmoudi/KeyTurn/releases/latest) · [Performance](#performance) · [Build from source](#build-from-source) · Created by [Amirhossein Mahmoudi](https://mamood.ir)
 
 | You typed | You meant | Layouts |
 | --- | --- | --- |
@@ -14,9 +14,9 @@ KeyTurn maps the same physical keys to your next installed layout. It doesn't tr
 ## Get started
 
 1. Enable at least two keyboard layouts in your operating system.
-2. Open [Native builds](https://github.com/ammahmoudi/KeyTurn/actions/workflows/build.yml), choose a successful **main** run, and download the artifact for your platform. GitHub requires sign-in and repository access. Extract the archive before launching.
-3. Run **KeyTurn.exe** on Windows, **KeyTurn.app** on macOS, or **bin/keyturn** on Linux. On macOS and Linux, extract the inner ZIP or tarball first.
-4. In an editor, leave the cursor after the mistyped word or select the exact text to fix. Press and release **Ctrl + Alt + K** (**Control + Option + K** on macOS). On Wayland, use the [clipboard workflow](#desktop-support) instead.
+2. Download the [latest release](https://github.com/ammahmoudi/KeyTurn/releases/latest) for your platform. GitHub requires sign-in and repository access.
+3. Run the standalone **.exe** on Windows. On macOS or Linux, extract the archive first and run **KeyTurn.app** or **bin/keyturn**.
+4. In an editor, leave the cursor after the mistyped word or select the exact text to fix. Press and release **Ctrl + Alt + K** (**Control + Option + K** on macOS). On [Wayland](#wayland-setup), set up your shortcut first.
 
 **Switch layout after correction** is on by default on Windows, macOS and X11. Turn it off to change only the text. If you have more than two layouts, repeat the shortcut to cycle through them. Reselect the result if needed. Use your editor’s Undo to revert the text.
 
@@ -48,11 +48,22 @@ A selection takes priority in all four cursor modes. KeyTurn looks back up to 25
 | Windows 10/11 | Hover over the tray icon to see the active shortcut. Click to edit, then **Save** to apply or **Cancel** to discard. **Manage keyboards** opens Windows language settings. Right-click the tray icon to quit. Optional start at sign-in. | Standard Edit fields support direct replacement. Other apps need Ctrl+C and Ctrl+V. Cursor modes also need an accessible text range. |
 | macOS 12+ | Open the keyboard menu-bar icon. Add KeyTurn to Login Items for startup. | Allow Accessibility for automatic replacement. Clipboard only doesn't need it. The packaged app is ad-hoc signed, not notarized. |
 | Linux X11 | Relaunch to reopen, or use `keyturn --background` at login. The title-bar menu offers **Convert clipboard** and **Quit KeyTurn**. | Configure at least two XKB groups together. Automatic replacement uses XTest, Ctrl+Insert and Ctrl+V. Cursor modes require AT-SPI support in the desktop and editor. |
-| Linux Wayland | Assign `keyturn --convert` to a custom desktop shortcut. | Clipboard only. Copy text, trigger the shortcut, focus KeyTurn if asked, then paste manually. Switch the keyboard yourself. If detection misses layouts, enter XKB IDs such as `us,ir`. |
+| Linux Wayland | Open **Set up shortcut** and approve a desktop shortcut, or copy the command for a manual binding. Relaunch to reopen settings. | Automatic modes need an editor that allows AT-SPI text edits. **Convert clipboard** works independently of the selected mode. |
+
+### Wayland setup
+
+<img src="screenshots/wayland.png" width="430" alt="Wayland settings showing Set up shortcut, correction modes, keyboard order and Convert clipboard">
+
+1. Open **Set up shortcut → Enable shortcut**. If your desktop offers a shortcut picker, approve a combination and keep KeyTurn running. Use `keyturn --background` at login. Shortcut approval is separate from saving your correction mode.
+2. **If no picker opens**, go back to **Set up shortcut → Copy command**. On Ubuntu / GNOME, open [Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts → +](https://help.gnome.org/gnome-help/keyboard-shortcuts-set.html#custom). Name it KeyTurn, paste the command, and assign an unused combination such as **Ctrl + Alt + K**. On KDE, use System Settings → Shortcuts. The copied command uses the full path to `keyturn --fix`; update it if you move the app. Use only one binding.
+3. Choose **What to fix** and **Save**. In an editor, try the shortcut after a word or with text selected. If the editor does not expose a safe editable range, copy the text, click **Convert clipboard**, return to the editor and paste. The command `keyturn --convert` always converts the clipboard, even in a cursor mode.
+4. **Keyboard order** comes from your desktop. If it looks right, leave **Layout options → Custom keyboards** blank. Otherwise enter XKB IDs in order, e.g. `us,ir` for English and Persian. **Prefer if ambiguous** is the layout you typed in when more than one matches.
+5. On KDE Plasma, KeyTurn can switch layouts through KWin. On GNOME, use **Super + Space** or enable the optional [Shyriiwook extension](https://extensions.gnome.org/extension/6691/shyriiwook/) and restart KeyTurn. **Switch layout after correction** appears when KeyTurn recognizes a supported switching service and keyboard IDs.
 
 ### Privacy and compatibility
 
 - Use **Selection only** if your editor doesn't expose the cursor. Use **Clipboard only** in terminals, remote sessions, elevated apps and editors that copy an entire line without a selection.
+- Wayland direct editing requires one active window and one focused editable field. KeyTurn checks the range before replacement, skips password fields and terminals, and limits explicit selections to 65,536 characters. Editors may treat insertion and deletion as separate Undo steps. If an edit cannot be verified, inspect the text before retrying.
 - Automatic copy/paste temporarily changes the system clipboard. Clipboard history, sync or other clipboard tools may retain that text. Restoration is best-effort; X11 restores plain text only. Avoid sensitive data and password fields.
 - Replacement is plain text. Formatting, IME input, dead keys, Caps Lock and mixed layouts can't always be reconstructed. Unmapped characters pass through. Similar keyboard variants can produce the same text on a step.
 

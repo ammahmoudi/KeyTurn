@@ -3,6 +3,10 @@
 #include "build_info.h"
 #include "github_mark.h"
 #include "linux_style.hpp"
+#include "wayland_edit.hpp"
+#include "wayland_layout.hpp"
+#include "wayland_setup.hpp"
+#include "wayland_shortcut.hpp"
 
 #include <atspi/atspi.h>
 #include <gtk/gtk.h>
@@ -56,6 +60,7 @@ void addSymbol(Layout& layout, unsigned code, int level, guint sym) {
 struct Keyboard {
     std::vector<Layout> layouts;
     Strings names;
+    Strings ids;
 
     void readLive(GdkKeymap* map, Display* x) {
         // Only look up levels the key actually has. GDK's X11 lookup indexes
@@ -129,7 +134,9 @@ struct Keyboard {
             names.emplace_back(name ? name : source.c_str());
             xkb_keymap_unref(map);
         }
-        return layouts.size() >= 2;
+        if (layouts.size() < 2) return false;
+        ids = sources;
+        return true;
     }
 };
 
@@ -276,13 +283,16 @@ struct Accessibility {
         if (status == 0) atspi_exit();
     }
 
-    Object<AtspiAccessible> editorFor(guint pid) {
-        if (!pid) return {};
+    bool ready() {
         if (status < 0) {
             status = atspi_init();
             if (status == 0) atspi_set_timeout(300, 300);
         }
-        if (status != 0 && status != 1) return {};
+        return status == 0 || status == 1;
+    }
+
+    Object<AtspiAccessible> editorFor(guint pid) {
+        if (!pid || !ready()) return {};
         Object<AtspiAccessible> desktop(atspi_get_desktop(0));
         if (!desktop) return {};
         auto until = g_get_monotonic_time() + 350 * G_TIME_SPAN_MILLISECOND;
@@ -344,9 +354,14 @@ class App {
     GtkClipboard* clipboard = nullptr;
     GtkWidget *window = nullptr, *layouts = nullptr, *status = nullptr, *instructions = nullptr;
     GtkWidget *modifier = nullptr, *letter = nullptr, *action = nullptr, *overrideList = nullptr;
+    GtkWidget* layoutOptions = nullptr;
     GtkWidget *phraseRow = nullptr, *phraseWords = nullptr;
     GtkWidget *source = nullptr, *options = nullptr, *switchLayout = nullptr;
     GtkWidget *switchState = nullptr, *saveButton = nullptr;
+    GtkWidget *shortcutButton = nullptr, *shortcutStatus = nullptr, *switchRow = nullptr, *manualSwitch = nullptr;
+    keyturn::WaylandShortcut portal;
+    keyturn::WaylandLayouts desktop;
+    bool hasBus = false;
     struct Settings {
         int key = 0, modifier = 0, action = 0, words = keyturn::defaultPhraseWords;
         bool switchLayout = true;
@@ -360,7 +375,7 @@ class App {
     bool canSimulate = false;
     Atom clipboardAtom = None;
 
-    enum class Phase { Idle, Release, Focus, Save, Copy, Read, Restore };
+    enum class Phase { Idle, Release, Focus, Save, Copy, Read, Restore, Edit };
     Phase phase = Phase::Idle;
     guint timer = 0;
     gint64 deadline = 0;
@@ -376,8 +391,8 @@ class App {
     RecentRange recent;
 
     Settings choices() const {
-        return {gtk_combo_box_get_active(GTK_COMBO_BOX(letter)),
-                gtk_combo_box_get_active(GTK_COMBO_BOX(modifier)),
+        return {x ? gtk_combo_box_get_active(GTK_COMBO_BOX(letter)) : 0,
+                x ? gtk_combo_box_get_active(GTK_COMBO_BOX(modifier)) : 0,
                 gtk_combo_box_get_active(GTK_COMBO_BOX(action)),
                 gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(phraseWords)),
                 !!gtk_switch_get_active(GTK_SWITCH(switchLayout))};
@@ -633,6 +648,10 @@ class App {
             (!XkbLockGroup(x, XkbUseCoreKbd, result.target) ||
              XkbGetState(x, XkbUseCoreKbd, &state) != Success || state.group != result.target))
             report += " · Layout switch failed";
+        if (!x && changed && !switchWayland(result.target)) {
+            report += " · Switch keyboard manually";
+            hideAfter = false;
+        }
         if (selection && changed) {
             message(report);
             deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
@@ -654,6 +673,29 @@ class App {
         }
     }
 
+    bool switchWayland(std::size_t target) {
+        if (!current.switchLayout || !desktop.supported() || keyboard.ids.empty()) return true;
+        return desktop.activate(keyboard.ids[target], desktop.isKde() ? desktopSources() : Strings{});
+    }
+
+    void editWayland() {
+        if (gtk_window_is_active(GTK_WINDOW(window))) {
+            message("Press the shortcut in an editor. For copied text, choose Convert clipboard.");
+            return;
+        }
+        phase = Phase::Edit;
+        if (!accessibility.ready()) {
+            finish("Accessibility unavailable. Copy text and choose Convert clipboard.");
+            present();
+            return;
+        }
+        auto result = keyturn::editWayland(currentAction().mode, current.words, keyboard.layouts, preferredSource);
+        const bool switchFailed = result.success && !switchWayland(result.target);
+        if (switchFailed) result.message += " · Switch keyboard manually";
+        finish(result.message);
+        if (!result.success || switchFailed) present();
+    }
+
     void start(bool fromGrab) {
         if (phase != Phase::Idle) return;
         if (keyboard.layouts.size() < 2) {
@@ -661,6 +703,7 @@ class App {
             return;
         }
         selection = fromGrab && currentAction().mode != Mode::Clipboard;
+        if (!x && selection) return editWayland();
         hideAfter = !x && !gtk_widget_get_visible(window);
         gtk_widget_set_sensitive(options, FALSE);
         gtk_widget_set_sensitive(saveButton, FALSE);
@@ -708,23 +751,50 @@ class App {
         return GDK_FILTER_REMOVE;
     }
 
-    bool save() {
-        if (x) {
-            g_key_file_set_integer(config, "X11", "key", current.key + 'A');
-            g_key_file_set_integer(config, "X11", "modifiers", current.modifier);
-            g_key_file_set_boolean(config, "X11", "switchLayout", current.switchLayout);
-            if (canSimulate) {
-                g_key_file_set_integer(config, "X11", "mode", int(currentAction().mode));
-                g_key_file_set_integer(config, "X11", "phraseWords", current.words);
-                g_key_file_remove_key(config, "X11", "clipboard", nullptr);
-            }
-        } else {
-            g_key_file_set_string(config, "Wayland", "layouts", gtk_entry_get_text(GTK_ENTRY(overrideList)));
-            g_key_file_set_integer(config, "Wayland", "source", gtk_combo_box_get_active(GTK_COMBO_BOX(source)));
-        }
+    bool writeConfig() {
         Text dir(g_path_get_dirname(configPath.c_str()), g_free);
         return g_mkdir_with_parents(dir.get(), 0700) == 0 &&
                g_key_file_save_to_file(config, configPath.c_str(), nullptr);
+    }
+
+    bool save() {
+        const char* group = x ? "X11" : "Wayland";
+        if (!x || canSimulate) {
+            g_key_file_set_integer(config, group, "mode", int(currentAction().mode));
+            g_key_file_set_integer(config, group, "phraseWords", current.words);
+        }
+        g_key_file_set_boolean(config, group, "switchLayout", current.switchLayout);
+        if (x) {
+            g_key_file_set_integer(config, group, "key", current.key + 'A');
+            g_key_file_set_integer(config, group, "modifiers", current.modifier);
+            if (canSimulate) g_key_file_remove_key(config, group, "clipboard", nullptr);
+        } else {
+            g_key_file_set_string(config, group, "layouts", gtk_entry_get_text(GTK_ENTRY(overrideList)));
+            g_key_file_set_integer(config, group, "source", gtk_combo_box_get_active(GTK_COMBO_BOX(source)));
+        }
+        return writeConfig();
+    }
+
+    void rememberPortal(bool enabled) {
+        if (enabled == !!g_key_file_get_boolean(config, "Wayland", "portal", nullptr)) return;
+        g_key_file_set_boolean(config, "Wayland", "portal", enabled);
+        if (!writeConfig()) message("Could not save your shortcut preference.");
+    }
+
+    void setupShortcut() {
+        auto* guide = ui::shortcutGuide(GTK_WINDOW(window), portal.configurable(), desktop.isKde(), hasBus);
+        g_signal_connect(guide, "response", G_CALLBACK(+[](GtkDialog* dialog, int response, gpointer data) {
+            auto& app = *static_cast<App*>(data);
+            gtk_widget_destroy(GTK_WIDGET(dialog));
+            if (response == ui::RequestShortcut) {
+                if (app.portal.configurable()) app.portal.configure();
+                else app.portal.enable();
+            } else if (response == ui::StopShortcut) {
+                app.portal.disable();
+                app.rememberPortal(false);
+                gtk_label_set_text(GTK_LABEL(app.shortcutStatus), "Choose a shortcut or set one in your desktop settings.");
+            }
+        }), this);
     }
 
     bool loadWayland(Keyboard& result, const char* text) const {
@@ -744,17 +814,19 @@ class App {
     }
 
     void refresh() {
+        if (phase == Phase::Edit) return;
         if (phase == Phase::Restore && paste && served) restore();
         finish("Ready");
         keyboard = {};
         if (x) {
             keyboard.readLive(map, x);
             bind();
-            updateOptions(choices());
         } else {
             Text custom(g_key_file_get_string(config, "Wayland", "layouts", nullptr), g_free);
             if (!loadWayland(keyboard, custom.get())) keyboard = {};
+            desktop.refresh();
         }
+        updateOptions(choices());
         showOrder();
     }
 
@@ -766,6 +838,9 @@ class App {
             const int index = g_key_file_get_integer(config, "Wayland", "source", nullptr);
             preferredSource = keyboard.names.empty() ? -1 : std::clamp(index, 0, int(keyboard.names.size()) - 1);
             gtk_combo_box_set_active(GTK_COMBO_BOX(source), preferredSource);
+            const bool canSwitch = desktop.supported() && !keyboard.ids.empty();
+            gtk_widget_set_visible(switchRow, canSwitch);
+            gtk_widget_set_visible(manualSwitch, !canSwitch);
             restoring = false;
         }
         std::string cycle;
@@ -789,9 +864,9 @@ class App {
     static void changed(GtkWidget*, gpointer data) {
         auto& app = *static_cast<App*>(data);
         if (app.restoring) return;
+        const auto draft = app.choices();
+        app.updateOptions(draft);
         if (app.x) {
-            const auto draft = app.choices();
-            app.updateOptions(draft);
             const auto& saved = app.current;
             if (draft.modifier == saved.modifier && draft.key == saved.key && draft.action == saved.action &&
                 draft.words == saved.words && draft.switchLayout == saved.switchLayout)
@@ -806,15 +881,15 @@ class App {
         if (x) {
             gtk_combo_box_set_active(GTK_COMBO_BOX(letter), current.key);
             gtk_combo_box_set_active(GTK_COMBO_BOX(modifier), current.modifier);
-            gtk_combo_box_set_active(GTK_COMBO_BOX(action), current.action);
-            gtk_spin_button_set_value(GTK_SPIN_BUTTON(phraseWords), current.words);
-            gtk_switch_set_active(GTK_SWITCH(switchLayout), current.switchLayout);
-            updateOptions(current);
         } else {
             Text ids(g_key_file_get_string(config, "Wayland", "layouts", nullptr), g_free);
             gtk_entry_set_text(GTK_ENTRY(overrideList), ids ? ids.get() : "");
             gtk_combo_box_set_active(GTK_COMBO_BOX(source), preferredSource);
         }
+        gtk_combo_box_set_active(GTK_COMBO_BOX(action), current.action);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(phraseWords), current.words);
+        gtk_switch_set_active(GTK_SWITCH(switchLayout), current.switchLayout);
+        updateOptions(current);
         restoring = false;
         if (phase == Phase::Idle && keyboard.layouts.size() >= 2)
             message(x && !hotkey ? "Shortcut unavailable." : "Ready");
@@ -824,8 +899,8 @@ class App {
         const Settings previous = current;
         bool rebind = false;
         Keyboard candidate;
+        gtk_spin_button_update(GTK_SPIN_BUTTON(phraseWords));
         if (x) {
-            gtk_spin_button_update(GTK_SPIN_BUTTON(phraseWords));
             current = choices();
             rebind = !hotkey || current.modifier != previous.modifier || current.key != previous.key;
             if (rebind) {
@@ -841,9 +916,11 @@ class App {
             const char* ids = gtk_entry_get_text(GTK_ENTRY(overrideList));
             if (!loadWayland(candidate, ids)) {
                 message("Enter two or more valid XKB layouts.");
+                gtk_expander_set_expanded(GTK_EXPANDER(layoutOptions), TRUE);
                 gtk_widget_grab_focus(overrideList);
                 return;
             }
+            current = choices();
         }
         if (!save()) {
             current = previous;
@@ -878,74 +955,91 @@ class App {
             ui::control(row, modifier, theme::fieldWidth - theme::keyWidth - 36);
             ui::control(row, gtk_label_new("+"));
             ui::control(row, letter, theme::keyWidth);
-            ui::divider(correction);
-            int mode = int(Mode::Word);
-            if (!canSimulate) mode = int(Mode::Clipboard);
-            else if (g_key_file_has_key(config, "X11", "mode", nullptr))
-                mode = g_key_file_get_integer(config, "X11", "mode", nullptr);
-            else if (g_key_file_get_boolean(config, "X11", "clipboard", nullptr))
-                mode = int(Mode::Clipboard);
-            action = actionPicker(mode);
-            gtk_widget_set_sensitive(action, canSimulate);
-            auto* actionRow = ui::row(correction, "document-edit-symbolic", "Wh_at to fix", action);
-            ui::control(actionRow, action, theme::fieldWidth);
-            ui::detail(correction, instructions);
-
-            phraseWords = gtk_spin_button_new_with_range(1, keyturn::maxPhraseWords, 1);
-            int words = g_key_file_get_integer(config, "X11", "phraseWords", nullptr);
-            if (words < 1 || words > keyturn::maxPhraseWords) words = keyturn::defaultPhraseWords;
-            gtk_spin_button_set_value(GTK_SPIN_BUTTON(phraseWords), words);
-            phraseRow = ui::row(correction, nullptr, "Maximum _words", phraseWords);
-            gtk_widget_set_margin_bottom(phraseRow, 8);
-            ui::control(phraseRow, phraseWords);
-            if (!canSimulate) ui::detail(correction, label("Automatic replacement needs XTEST and XFixes."));
-
-            ui::divider(keyboards);
-            switchLayout = gtk_switch_new();
-            gtk_switch_set_active(GTK_SWITCH(switchLayout),
-                !g_key_file_has_key(config, "X11", "switchLayout", nullptr) ||
-                g_key_file_get_boolean(config, "X11", "switchLayout", nullptr));
-            auto* layoutRow = ui::row(keyboards, "object-flip-horizontal-symbolic", "Switch _layout after correction", switchLayout);
-            switchState = ui::style(gtk_label_new(nullptr), "kt-secondary");
-            ui::control(layoutRow, switchState);
-            ui::control(layoutRow, switchLayout);
-            current = choices();
-            g_signal_connect(phraseWords, "value-changed", G_CALLBACK(changed), this);
-            g_signal_connect(switchLayout, "notify::active", G_CALLBACK(+[](GtkSwitch* field, GParamSpec*, gpointer data) {
-                changed(GTK_WIDGET(field), data);
-            }), this);
             g_signal_connect(modifier, "changed", G_CALLBACK(changed), this);
             g_signal_connect(letter, "changed", G_CALLBACK(changed), this);
-            g_signal_connect(action, "changed", G_CALLBACK(changed), this);
         } else {
-            auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-            overrideList = gtk_entry_new();
-            Text ids(g_key_file_get_string(config, "Wayland", "layouts", nullptr), g_free);
-            gtk_entry_set_text(GTK_ENTRY(overrideList), ids ? ids.get() : "");
-            gtk_entry_set_placeholder_text(GTK_ENTRY(overrideList), "Desktop layouts");
-            atk_object_set_name(gtk_widget_get_accessible(overrideList), "XKB layout override");
-            gtk_entry_set_max_length(GTK_ENTRY(overrideList), 128);
-            gtk_box_pack_start(GTK_BOX(row), overrideList, TRUE, TRUE, 0);
-            auto* shortcut = ui::row(correction, "input-keyboard-symbolic", "Desktop shortcut");
-            ui::control(shortcut, gtk_label_new("keyturn --convert"));
-            ui::divider(correction);
-            auto* mode = ui::row(correction, "document-edit-symbolic", "What to fix");
-            ui::control(mode, gtk_label_new("Clipboard only"));
-            ui::detail(correction, instructions);
-            gtk_label_set_text(GTK_LABEL(instructions), "Wayland: copy text, run the shortcut and paste. Focus KeyTurn if asked. Switch your layout manually.");
-            ui::divider(keyboards);
-            gtk_widget_set_margin_top(row, 12);
-            gtk_widget_set_margin_bottom(row, 8);
-            gtk_container_add(GTK_CONTAINER(keyboards), row);
-            ui::detail(keyboards, label("Use XKB IDs like us,ru or leave blank for desktop layouts."));
-            source = gtk_combo_box_text_new();
-            auto* preference = ui::row(keyboards, nullptr, "_Prefer if ambiguous", source);
-            ui::control(preference, source);
-            gtk_widget_set_margin_bottom(preference, 10);
-            g_signal_connect(overrideList, "changed", G_CALLBACK(changed), this);
-            g_signal_connect_swapped(overrideList, "activate", G_CALLBACK(+[](App* app) { app->apply(); }), this);
-            g_signal_connect(source, "changed", G_CALLBACK(changed), this);
+            shortcutButton = gtk_button_new_with_mnemonic("Set up s_hortcut…");
+            auto* row = ui::row(correction, "input-keyboard-symbolic", "Wayland shortcut");
+            ui::control(row, shortcutButton);
+            shortcutStatus = label("Choose a shortcut or set one in your desktop settings.");
+            ui::detail(correction, shortcutStatus);
+            g_signal_connect_swapped(shortcutButton, "clicked", G_CALLBACK(+[](App* app) { app->setupShortcut(); }), this);
         }
+        ui::divider(correction);
+        const char* group = x ? "X11" : "Wayland";
+        int mode = int(Mode::Word);
+        if (x && !canSimulate) mode = int(Mode::Clipboard);
+        else if (g_key_file_has_key(config, group, "mode", nullptr))
+            mode = g_key_file_get_integer(config, group, "mode", nullptr);
+        else if (x && g_key_file_get_boolean(config, group, "clipboard", nullptr))
+            mode = int(Mode::Clipboard);
+        action = actionPicker(mode);
+        gtk_widget_set_sensitive(action, !x || canSimulate);
+        auto* actionRow = ui::row(correction, "document-edit-symbolic", "Wh_at to fix", action);
+        ui::control(actionRow, action, theme::fieldWidth);
+        ui::detail(correction, instructions);
+
+        phraseWords = gtk_spin_button_new_with_range(1, keyturn::maxPhraseWords, 1);
+        int words = g_key_file_get_integer(config, group, "phraseWords", nullptr);
+        if (words < 1 || words > keyturn::maxPhraseWords) words = keyturn::defaultPhraseWords;
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(phraseWords), words);
+        phraseRow = ui::row(correction, nullptr, "Maximum _words", phraseWords);
+        gtk_widget_set_margin_bottom(phraseRow, 8);
+        ui::control(phraseRow, phraseWords);
+        if (x && !canSimulate) ui::detail(correction, label("Automatic replacement needs XTEST and XFixes."));
+
+        if (!x) buildLayoutOptions(keyboards);
+        ui::divider(keyboards);
+        switchLayout = gtk_switch_new();
+        gtk_switch_set_active(GTK_SWITCH(switchLayout),
+            !g_key_file_has_key(config, group, "switchLayout", nullptr) ||
+            g_key_file_get_boolean(config, group, "switchLayout", nullptr));
+        switchRow = ui::row(keyboards, "object-flip-horizontal-symbolic", "Switch _layout after correction", switchLayout);
+        switchState = ui::style(gtk_label_new(nullptr), "kt-secondary");
+        ui::control(switchRow, switchState);
+        ui::control(switchRow, switchLayout);
+        if (!x) {
+            manualSwitch = label(desktop.isGnome() ?
+                "Switch layouts with Super + Space. See Layout help for automatic switching." :
+                "Switch your keyboard manually. This desktop has no supported layout switch.");
+            gtk_widget_set_margin_top(manualSwitch, 14);
+            ui::detail(keyboards, manualSwitch);
+        }
+        current = choices();
+        g_signal_connect(phraseWords, "value-changed", G_CALLBACK(changed), this);
+        g_signal_connect(switchLayout, "notify::active", G_CALLBACK(+[](GtkSwitch* field, GParamSpec*, gpointer data) {
+            changed(GTK_WIDGET(field), data);
+        }), this);
+        g_signal_connect(action, "changed", G_CALLBACK(changed), this);
+    }
+
+    void buildLayoutOptions(GtkWidget* keyboards) {
+        layoutOptions = gtk_expander_new_with_mnemonic("Layout _options");
+        gtk_widget_set_margin_start(layoutOptions, 32);
+        gtk_widget_set_margin_bottom(layoutOptions, 14);
+        gtk_container_add(GTK_CONTAINER(keyboards), layoutOptions);
+        auto* fields = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        gtk_widget_set_margin_top(fields, 10);
+        gtk_container_add(GTK_CONTAINER(layoutOptions), fields);
+        overrideList = gtk_entry_new();
+        Text ids(g_key_file_get_string(config, "Wayland", "layouts", nullptr), g_free);
+        gtk_entry_set_text(GTK_ENTRY(overrideList), ids ? ids.get() : "");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(overrideList), "Automatic (desktop layouts)");
+        gtk_entry_set_max_length(GTK_ENTRY(overrideList), 128);
+        auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        auto* title = gtk_label_new_with_mnemonic("Custom _keyboards");
+        gtk_label_set_mnemonic_widget(GTK_LABEL(title), overrideList);
+        gtk_container_add(GTK_CONTAINER(row), title);
+        gtk_box_pack_start(GTK_BOX(row), overrideList, TRUE, TRUE, 0);
+        gtk_container_add(GTK_CONTAINER(fields), row);
+        gtk_container_add(GTK_CONTAINER(fields), label("Leave blank if the order above is correct. Otherwise enter XKB IDs, e.g. us,ir for English → Persian."));
+        source = gtk_combo_box_text_new();
+        auto* preference = ui::row(fields, nullptr, "_Prefer if ambiguous", source);
+        gtk_widget_set_margin_start(preference, 0);
+        ui::control(preference, source);
+        g_signal_connect(overrideList, "changed", G_CALLBACK(changed), this);
+        g_signal_connect_swapped(overrideList, "activate", G_CALLBACK(+[](App* app) { app->apply(); }), this);
+        g_signal_connect(source, "changed", G_CALLBACK(changed), this);
     }
 
 public:
@@ -966,6 +1060,9 @@ public:
                 static_cast<App*>(data)->ownerChanged(event);
             }), this);
         }
+        auto* bus = g_application_get_dbus_connection(G_APPLICATION(application));
+        hasBus = bus != nullptr;
+        if (!x) desktop.init(bus);
         g_key_file_load_from_file(config, configPath.c_str(), G_KEY_FILE_NONE, nullptr);
         window = gtk_application_window_new(application);
         gtk_widget_add_events(window, GDK_PROPERTY_CHANGE_MASK);
@@ -1018,7 +1115,7 @@ public:
         gtk_container_add(GTK_CONTAINER(body), heading);
 
         options = gtk_box_new(GTK_ORIENTATION_VERTICAL, theme::cardGap);
-        gtk_container_add(GTK_CONTAINER(body), options);
+        gtk_container_add(GTK_CONTAINER(body), x ? options : ui::scrollable(options, 290));
         auto* correction = ui::card(options);
         auto* keyboards = ui::card(options);
         instructions = label(nullptr);
@@ -1027,9 +1124,19 @@ public:
         gtk_button_set_label(GTK_BUTTON(help), "Layout help");
         auto* popover = gtk_popover_new(help);
         gtk_container_set_border_width(GTK_CONTAINER(popover), 14);
-        gtk_container_add(GTK_CONTAINER(popover), label(x ?
-            "Set two or more layouts together in your desktop keyboard settings. Automatic replacement uses Ctrl+Insert and Ctrl+V and restores only plain clipboard text." :
-            "Assign keyturn --convert to a desktop shortcut. Enter two or more XKB layouts here if detection fails."));
+        auto* tips = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+        gtk_container_add(GTK_CONTAINER(popover), tips);
+        gtk_container_add(GTK_CONTAINER(tips), label(x ?
+            "X11: choose a shortcut and mode above, then Save. In an editor, press and release the shortcut after typing, or select text first. Automatic replacement uses Ctrl+Insert and Ctrl+V and restores only plain clipboard text." :
+            "Wayland: add keyboards in your desktop settings. If the order is correct, leave Custom keyboards blank. Prefer if ambiguous tells KeyTurn which layout you typed in when several match."));
+        gtk_container_add(GTK_CONTAINER(tips), label(x ?
+            "Enable at least two XKB layouts together. If your editor does not expose the cursor, try Selection only or copy the text and use Convert clipboard in the menu." :
+            "Cursor and selection modes need an accessible editor. If editing is blocked, copy text, choose Convert clipboard and paste. The clipboard will contain the result."));
+        if (!x && desktop.isGnome()) {
+            gtk_container_add(GTK_CONTAINER(tips), label("On GNOME, enable the optional Shyriiwook extension and restart KeyTurn to allow automatic layout switching."));
+            gtk_container_add(GTK_CONTAINER(tips), gtk_link_button_new_with_label(
+                "https://extensions.gnome.org/extension/6691/shyriiwook/", "Shyriiwook on GNOME Extensions"));
+        }
         gtk_widget_show_all(gtk_bin_get_child(GTK_BIN(popover)));
         gtk_menu_button_set_popover(GTK_MENU_BUTTON(help), popover);
         ui::control(order, ui::style(help, "kt-link"));
@@ -1039,9 +1146,18 @@ public:
 
         auto* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
         status = ui::style(label(nullptr), "kt-secondary");
-        gtk_label_set_max_width_chars(GTK_LABEL(status), 28);
         atk_object_set_role(gtk_widget_get_accessible(status), ATK_ROLE_STATUSBAR);
-        gtk_box_pack_start(GTK_BOX(actions), status, TRUE, TRUE, 0);
+        if (x) {
+            gtk_label_set_max_width_chars(GTK_LABEL(status), 28);
+            gtk_box_pack_start(GTK_BOX(actions), status, TRUE, TRUE, 0);
+        } else {
+            gtk_container_add(GTK_CONTAINER(body), status);
+            auto* convertButton = gtk_button_new_with_mnemonic("Con_vert clipboard");
+            gtk_widget_set_size_request(convertButton, -1, 40);
+            gtk_widget_set_halign(convertButton, GTK_ALIGN_START);
+            gtk_box_pack_start(GTK_BOX(actions), convertButton, TRUE, TRUE, 0);
+            g_signal_connect_swapped(convertButton, "clicked", G_CALLBACK(+[](App* app) { app->start(false); }), this);
+        }
         auto* cancelButton = gtk_button_new_with_mnemonic("_Cancel");
         saveButton = ui::style(gtk_button_new_with_mnemonic("_Save"), "kt-save");
         for (auto* item : {cancelButton, saveButton}) {
@@ -1065,19 +1181,29 @@ public:
         gtk_widget_show_all(body);
         gtk_widget_realize(window);
         refresh();
+        if (!x && keyboard.layouts.size() < 2)
+            gtk_expander_set_expanded(GTK_EXPANDER(layoutOptions), TRUE);
+        if (!x && bus) {
+            portal.init(bus, [this] { start(true); }, [this](const std::string& text) {
+                gtk_label_set_text(GTK_LABEL(shortcutStatus), text.c_str());
+                if (portal.active()) rememberPortal(true);
+            });
+            if (g_key_file_get_boolean(config, "Wayland", "portal", nullptr)) portal.enable();
+        }
         g_signal_connect(map, "keys-changed", G_CALLBACK(+[](GdkKeymap*, gpointer data) {
             static_cast<App*>(data)->refresh();
         }), this);
     }
 
     void present() {
-        if (!gtk_widget_get_visible(window)) gtk_widget_grab_focus(x ? modifier : overrideList);
+        if (!gtk_widget_get_visible(window)) gtk_widget_grab_focus(x ? modifier : shortcutButton);
         gtk_window_present(GTK_WINDOW(window));
     }
 
     int command(GApplicationCommandLine* command) {
         auto* flags = g_application_command_line_get_options_dict(command);
         if (g_variant_dict_contains(flags, "convert")) start(false);
+        else if (g_variant_dict_contains(flags, "fix")) start(true);
         else if (!g_variant_dict_contains(flags, "background")) present();
         return 0;
     }
@@ -1090,6 +1216,8 @@ int main(int argc, char** argv) {
     auto* application = gtk_application_new("io.github.keyturn.KeyTurn", G_APPLICATION_HANDLES_COMMAND_LINE);
     g_application_add_main_option(G_APPLICATION(application), "background", 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE,
                                   "Start without showing settings", nullptr);
+    g_application_add_main_option(G_APPLICATION(application), "fix", 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE,
+                                  "Run the saved correction mode in the focused editor", nullptr);
     g_application_add_main_option(G_APPLICATION(application), "convert", 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE,
                                   "Convert clipboard text", nullptr);
     g_signal_connect(application, "startup", G_CALLBACK(+[](GtkApplication* instance, gpointer data) {

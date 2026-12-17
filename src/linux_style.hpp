@@ -76,6 +76,22 @@ inline void installStyle(GtkWidget* window) {
     style(window, "keyturn");
 }
 
+// Keep dialog actions within reach on short screens and with large system fonts.
+inline GtkWidget* scrollable(GtkWidget* content, int reserved) {
+    auto* display = gtk_widget_get_display(content);
+    auto* monitor = gdk_display_get_primary_monitor(display);
+    if (!monitor) monitor = gdk_display_get_monitor(display, 0);
+    GdkRectangle area;
+    gdk_monitor_get_workarea(monitor, &area);
+    auto* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    auto* view = GTK_SCROLLED_WINDOW(scroll);
+    gtk_scrolled_window_set_policy(view, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(view, TRUE);
+    gtk_scrolled_window_set_max_content_height(view, MAX(180, area.height - reserved));
+    gtk_container_add(GTK_CONTAINER(scroll), content);
+    return scroll;
+}
+
 inline GtkWidget* card(GtkWidget* parent) {
     auto* surface = style(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0), "kt-card");
     gtk_container_add(GTK_CONTAINER(parent), surface);
