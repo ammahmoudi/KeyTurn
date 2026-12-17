@@ -34,6 +34,16 @@ public:
         return it != end && it->unit == c ? it->position : -1;
     }
 };
+// Some editors capitalize the first Latin letter automatically. On Persian
+// keyboards that Shift can produce a vowel mark with no letter to attach to.
+bool arabicLetterOrMark(char16_t c) {
+    return (c >= 0x0620 && c <= 0x065f) || (c >= 0x066e && c <= 0x06d3) ||
+           (c >= 0x0750 && c <= 0x077f);
+}
+
+bool vowelMark(std::u16string_view key) {
+    return key.size() == 1 && key.front() >= 0x064b && key.front() <= 0x0652;
+}
 } // namespace
 
 Conversion convert(std::u16string_view text, const std::vector<Layout>& layouts, std::size_t active) {
@@ -61,8 +71,19 @@ Conversion convert(std::u16string_view text, const std::vector<Layout>& layouts,
     const ReverseMap map(layouts[source]);
     const auto& target = layouts[result.target].keys;
     result.text.reserve(text.size());
-    for (char16_t c : text) {
-        const int pos = map.find(c);
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char16_t c = text[i];
+        int pos = map.find(c);
+        if (pos >= 128 && pos < 256 && vowelMark(target[pos]) &&
+            c >= u'A' && c <= u'Z' && i + 1 < text.size() &&
+            text[i + 1] >= u'a' && text[i + 1] <= u'z' &&
+            (result.text.empty() || !arabicLetterOrMark(result.text.back()))) {
+            const auto& base = layouts[source].keys[pos - 128];
+            const auto& letter = target[pos - 128];
+            if (base.size() == 1 && base.front() == c + (u'a' - u'A') &&
+                letter.size() == 1 && arabicLetterOrMark(letter.front()) && !vowelMark(letter))
+                pos -= 128;
+        }
         if (pos >= 0 && !target[pos].empty()) result.text += target[pos];
         else result.text += c;
     }
