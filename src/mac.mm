@@ -1,4 +1,4 @@
-#import <Cocoa/Cocoa.h>
+#import "mac_delegate.h"
 #import <Carbon/Carbon.h>
 #import <ApplicationServices/ApplicationServices.h>
 
@@ -6,6 +6,7 @@
 #include "recent.hpp"
 #include "build_info.h"
 #include "github_mark.h"
+#include "settings_theme.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -188,10 +189,24 @@ void addMode(NSPopUpButton *picker, keyturn::Mode mode, NSString *name, NSString
     item.accessibilityHelp = detail;
 }
 
-NSTextField *paragraph() {
+namespace theme = keyturn::theme;
+constexpr CGFloat cardWidth = theme::width - 2 * theme::margin;
+constexpr CGFloat rowWidth = cardWidth - 2 * theme::inset;
+constexpr CGFloat indent = 32;
+
+NSColor *color(unsigned rgb, NSColor *systemColor) {
+    NSColor *light = [NSColor colorWithSRGBRed:(rgb >> 16) / 255.0 green:((rgb >> 8) & 255) / 255.0
+                                        blue:(rgb & 255) / 255.0 alpha:1];
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+        return [appearance.name isEqualToString:NSAppearanceNameAqua] ? light : systemColor;
+    }];
+}
+
+NSTextField *paragraph(CGFloat width = rowWidth - indent) {
     NSTextField *label = [NSTextField wrappingLabelWithString:@""];
-    label.preferredMaxLayoutWidth = 390;
-    [label.widthAnchor constraintEqualToConstant:390].active = YES;
+    label.preferredMaxLayoutWidth = width;
+    [label.widthAnchor constraintEqualToConstant:width].active = YES;
+    label.textColor = color(theme::secondary, NSColor.secondaryLabelColor);
     return label;
 }
 
@@ -204,9 +219,71 @@ NSStackView *row(NSArray<NSView *> *views) {
 }
 } // namespace
 
-@interface KeyTurnDelegate : NSObject <NSApplicationDelegate>
-- (void)hotKeyPressed:(BOOL)pressed;
+@interface SettingsCard : NSStackView
 @end
+
+@implementation SettingsCard
+- (void)drawRect:(NSRect)dirty {
+    NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
+                                                       xRadius:9 yRadius:9];
+    [color(theme::card, NSColor.controlBackgroundColor) setFill];
+    [path fill];
+    [color(theme::edge, NSColor.separatorColor) setStroke];
+    [path stroke];
+    [super drawRect:dirty];
+}
+@end
+
+namespace {
+NSStackView *column(NSStackView *stack, NSArray<NSView *> *views, CGFloat gap) {
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = gap;
+    stack.detachesHiddenViews = YES;
+    for (NSView *view in views) [stack addArrangedSubview:view];
+    return stack;
+}
+
+NSStackView *card(NSArray<NSView *> *views) {
+    NSStackView *stack = column([SettingsCard new], views, 14);
+    stack.edgeInsets = NSEdgeInsetsMake(16, theme::inset, 16, theme::inset);
+    return stack;
+}
+
+NSBox *divider() {
+    NSBox *line = [NSBox new];
+    line.boxType = NSBoxSeparator;
+    [line.widthAnchor constraintEqualToConstant:rowWidth].active = YES;
+    return line;
+}
+
+NSStackView *line(NSArray<NSView *> *views, CGFloat width = rowWidth) {
+    NSStackView *stack = row(views);
+    [stack.widthAnchor constraintEqualToConstant:width].active = YES;
+    return stack;
+}
+
+NSStackView *setting(NSString *symbol, NSString *title, NSView *control) {
+    NSImageView *icon = [NSImageView imageViewWithImage:
+        [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]];
+    icon.contentTintColor = color(theme::accent, NSColor.controlAccentColor);
+    [icon.widthAnchor constraintEqualToConstant:20].active = YES;
+    NSTextField *label = [NSTextField labelWithString:title];
+    label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    label.textColor = color(theme::ink, NSColor.labelColor);
+    NSStackView *stack = line(@[icon, label, [NSView new], control]);
+    [stack setCustomSpacing:12 afterView:icon];
+    [stack.heightAnchor constraintGreaterThanOrEqualToConstant:28].active = YES;
+    return stack;
+}
+
+NSStackView *detail(NSView *view) {
+    NSStackView *stack = row(@[view]);
+    stack.edgeInsets = NSEdgeInsetsMake(0, indent, 0, 0);
+    return stack;
+}
+} // namespace
+
 
 static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context) {
     EventHotKeyID keyID{};
@@ -222,8 +299,12 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSString *_message;
     NSWindow *_window;
     NSPopUpButton *_modifierPicker, *_letterPicker, *_actionPicker, *_wordPicker;
-    NSStackView *_wordLimit;
+    NSStackView *_wordLimit, *_hint;
     NSButton *_permission;
+    NSSwitch *_switchLayout;
+    NSTextField *_switchState;
+    keyturn::Mode _mode;
+    int _words;
     NSTextField *_instructions, *_layoutNames, *_status;
     EventHotKeyRef _hotKey;
     EventHandlerRef _handler;
@@ -277,15 +358,18 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     const EventTypeSpec events[] = {{kEventClassKeyboard, kEventHotKeyPressed},
                                     {kEventClassKeyboard, kEventHotKeyReleased}};
     InstallApplicationEventHandler(handleHotKey, std::size(events), events, (__bridge void *)self, &_handler);
-    [self changeShortcut:nil];
+    [self registerShortcut];
+    [self refreshSettings];
     if (![defaults boolForKey:@"shownSettings"] && ![NSProcessInfo.processInfo.arguments containsObject:@"--background"])
         [self showSettings:nil];
 }
 
-- (void)buildSettings {
-    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 438, 320)
+- (NSWindow *)buildSettings {
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, theme::width, 480)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:YES];
-    _window.title = @"KeyTurn Settings";
+    _window.title = @"KeyTurn";
+    _window.delegate = self;
+    _window.backgroundColor = color(theme::canvas, NSColor.windowBackgroundColor);
     _window.titlebarAppearsTransparent = YES;
     _window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
     _window.releasedWhenClosed = NO;
@@ -298,17 +382,9 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     for (char c = 'A'; c <= 'Z'; ++c) [_letterPicker addItemWithTitle:[NSString stringWithFormat:@"%c", c]];
     [_letterPicker selectItemAtIndex:_letter];
     _letterPicker.accessibilityLabel = @"Shortcut key, US keyboard position";
-    for (NSPopUpButton *picker in @[_modifierPicker, _letterPicker]) {
-        picker.target = self;
-        picker.action = @selector(changeShortcut:);
-    }
-    NSTextField *shortcut = [NSTextField labelWithString:@"Global shortcut"];
-    shortcut.font = [NSFont boldSystemFontOfSize:13];
-    NSTextField *hint = [NSTextField labelWithString:@"Press and release the keys. Positions follow the US keyboard."];
-    hint.textColor = NSColor.secondaryLabelColor;
-    hint.font = [NSFont systemFontOfSize:12];
-    NSTextField *action = [NSTextField labelWithString:@"Action"];
-    action.font = shortcut.font;
+    _modifierPicker.toolTip = _letterPicker.toolTip = @"Press and release the shortcut. Letters follow US keyboard positions.";
+    [_letterPicker.widthAnchor constraintEqualToConstant:theme::keyWidth].active = YES;
+    NSStackView *shortcut = line(@[_modifierPicker, [NSTextField labelWithString:@"+"], _letterPicker], theme::fieldWidth);
     _actionPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     addMode(_actionPicker, keyturn::Mode::Word, @"Last word", @"Fix the word before the cursor.");
     addMode(_actionPicker, keyturn::Mode::Phrase, @"Recent phrase", @"Fix recent words up to your word limit.");
@@ -323,32 +399,36 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     cell.usesItemFromMenu = NO;
     cell.menuItem = [[NSMenuItem alloc] initWithTitle:_actionPicker.selectedItem.representedObject
                                               action:nullptr keyEquivalent:@""];
-    [_actionPicker.widthAnchor constraintEqualToConstant:170].active = YES;
-    _actionPicker.accessibilityLabel = action.stringValue;
-    _actionPicker.target = self;
-    _actionPicker.action = @selector(changeMode:);
+    _mode = static_cast<keyturn::Mode>(_actionPicker.selectedItem.tag);
+    [_actionPicker.widthAnchor constraintEqualToConstant:theme::fieldWidth].active = YES;
+    _actionPicker.accessibilityLabel = @"What to fix";
     _wordPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     for (int words = 1; words <= keyturn::maxPhraseWords; ++words)
         [_wordPicker addItemWithTitle:[NSString stringWithFormat:@"%d", words]];
     const NSInteger words = [NSUserDefaults.standardUserDefaults integerForKey:@"phraseWords"];
     [_wordPicker selectItemAtIndex:std::clamp<NSInteger>(words, 1, keyturn::maxPhraseWords) - 1];
     _wordPicker.accessibilityLabel = @"Maximum words in a recent phrase";
-    _wordPicker.target = self;
-    _wordPicker.action = @selector(changePhraseWords:);
-    _wordLimit = row(@[[NSTextField labelWithString:@"Max words"], _wordPicker]);
+    _words = static_cast<int>(_wordPicker.indexOfSelectedItem + 1);
+    [_wordPicker.widthAnchor constraintEqualToConstant:theme::keyWidth].active = YES;
+    _wordLimit = detail(line(@[[NSTextField labelWithString:@"Maximum words"], [NSView new], _wordPicker],
+                             rowWidth - indent));
     _instructions = paragraph();
+    _hint = detail(_instructions);
     _permission = [NSButton buttonWithTitle:@"Allow Accessibility…" target:self action:@selector(requestAccess:)];
-    NSTextField *layouts = [NSTextField labelWithString:@"Keyboard layouts"];
-    layouts.font = [NSFont boldSystemFontOfSize:13];
-    NSButton *keyboard = [NSButton buttonWithTitle:@"Keyboard Settings…" target:self action:@selector(openKeyboard:)];
+    NSButton *keyboard = [NSButton buttonWithTitle:@"Manage keyboards" target:self action:@selector(openKeyboard:)];
+    keyboard.bordered = NO;
+    keyboard.contentTintColor = color(theme::accent, NSColor.linkColor);
     _layoutNames = paragraph();
-    NSButton *switchLayout = [NSButton checkboxWithTitle:@"Switch keyboard layout after correction"
-        target:self action:@selector(changeSwitchLayout:)];
-    switchLayout.state = [NSUserDefaults.standardUserDefaults boolForKey:@"switchLayout"]
+    _switchLayout = [NSSwitch new];
+    _switchLayout.accessibilityLabel = @"Switch layout after correction";
+    _switchLayout.state = [NSUserDefaults.standardUserDefaults boolForKey:@"switchLayout"]
         ? NSControlStateValueOn : NSControlStateValueOff;
-    NSBox *divider = [NSBox new];
-    divider.boxType = NSBoxSeparator;
-    [divider.widthAnchor constraintEqualToConstant:390].active = YES;
+    _switchState = [NSTextField labelWithString:@""];
+    _switchState.textColor = color(theme::secondary, NSColor.secondaryLabelColor);
+    for (NSControl *control in @[_modifierPicker, _letterPicker, _actionPicker, _wordPicker, _switchLayout]) {
+        control.target = self;
+        control.action = @selector(editSettings:);
+    }
     NSImage *person = [NSImage imageWithSystemSymbolName:@"person.crop.circle"
                                accessibilityDescription:@"Creator website"];
     NSButton *website = [NSButton buttonWithImage:person target:self action:@selector(openWebsite:)];
@@ -363,27 +443,33 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSButton *repo = [NSButton buttonWithImage:mark target:self action:@selector(openRepository:)];
     repo.bordered = NO;
     repo.toolTip = repo.accessibilityLabel = @"KeyTurn on GitHub";
-    NSStackView *header = row(@[release, website, repo]);
-    header.edgeInsets = NSEdgeInsetsMake(0, 4, 0, 12);
-    [header setFrameSize:header.fittingSize];
-    NSTitlebarAccessoryViewController *links = [NSTitlebarAccessoryViewController new];
-    links.layoutAttribute = NSLayoutAttributeRight;
-    links.view = header;
-    [_window addTitlebarAccessoryViewController:links];
-    _status = paragraph();
-    NSButton *done = [NSButton buttonWithTitle:@"Done" target:_window action:@selector(performClose:)];
-    done.keyEquivalent = @"\r";
-    NSStackView *stack = [NSStackView stackViewWithViews:@[
-        row(@[shortcut, _modifierPicker, _letterPicker]), hint, row(@[action, _actionPicker, _wordLimit]),
-        _instructions, _permission,
-        row(@[layouts, keyboard]), _layoutNames, switchLayout, divider, _status, done]];
-    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    stack.alignment = NSLayoutAttributeLeading;
-    stack.spacing = 10;
-    stack.edgeInsets = NSEdgeInsetsMake(20, 24, 20, 24);
-    [stack setCustomSpacing:18 afterView:hint];
-    [stack setCustomSpacing:18 afterView:_layoutNames];
+    for (NSButton *link in @[website, repo]) {
+        [link.widthAnchor constraintEqualToConstant:32].active = YES;
+        [link.heightAnchor constraintEqualToConstant:32].active = YES;
+    }
+    NSTextField *title = [NSTextField labelWithString:@"Settings"];
+    title.font = [NSFont systemFontOfSize:22 weight:NSFontWeightSemibold];
+    title.textColor = color(theme::ink, NSColor.labelColor);
+    NSStackView *header = line(@[title, [NSView new], release, website, repo], cardWidth);
+    NSStackView *correction = card(@[setting(@"keyboard", @"Shortcut", shortcut), divider(),
+        setting(@"pencil", @"What to fix", _actionPicker), _wordLimit, _hint, _permission]);
+    NSStackView *keyboards = card(@[setting(@"globe", @"Keyboard order", keyboard), detail(_layoutNames), divider(),
+        setting(@"arrow.left.arrow.right", @"Switch layout after correction", row(@[_switchState, _switchLayout]))]);
+    _status = paragraph(cardWidth - 224);
+    NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:_window action:@selector(performClose:)];
+    NSButton *save = [NSButton buttonWithTitle:@"Save" target:self action:@selector(saveSettings:)];
+    for (NSButton *button in @[cancel, save]) {
+        button.controlSize = NSControlSizeLarge;
+        [button.widthAnchor constraintEqualToConstant:104].active = YES;
+    }
+    cancel.keyEquivalent = @"\033";
+    save.keyEquivalent = @"\r";
+    NSStackView *footer = line(@[_status, cancel, save], cardWidth);
+    NSStackView *stack = column([NSStackView new], @[header, correction, keyboards, footer], theme::cardGap);
+    stack.edgeInsets = NSEdgeInsetsMake(12, theme::margin, 20, theme::margin);
     _window.contentView = stack;
+    _window.initialFirstResponder = _modifierPicker;
+    return _window;
 }
 
 - (void)showSettings:(id)sender {
@@ -424,35 +510,45 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.keyboard"]];
 }
 
-- (void)changeSwitchLayout:(NSButton *)sender {
-    [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:@"switchLayout"];
-    [self setStatus:nil];
-}
-
-- (void)changeMode:(id)sender {
-    [NSUserDefaults.standardUserDefaults setInteger:_actionPicker.selectedItem.tag forKey:@"mode"];
+- (void)editSettings:(id)sender {
     NSPopUpButtonCell *cell = (NSPopUpButtonCell *)_actionPicker.cell;
     cell.menuItem.title = _actionPicker.selectedItem.representedObject;
     _actionPicker.needsDisplay = YES;
     [self setStatus:nil];
 }
 
-- (void)changePhraseWords:(NSPopUpButton *)sender {
-    [NSUserDefaults.standardUserDefaults setInteger:sender.indexOfSelectedItem + 1 forKey:@"phraseWords"];
-    [self setStatus:nil];
+- (void)windowWillClose:(NSNotification *)notification {
+    [_modifierPicker selectItemAtIndex:_modifier];
+    [_letterPicker selectItemAtIndex:_letter];
+    [_actionPicker selectItemWithTag:static_cast<NSInteger>(_mode)];
+    [_wordPicker selectItemAtIndex:_words - 1];
+    _switchLayout.state = [NSUserDefaults.standardUserDefaults boolForKey:@"switchLayout"]
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    [self editSettings:nil];
 }
 
-- (void)changeShortcut:(id)sender {
+- (void)saveSettings:(id)sender {
+    if (![self registerShortcut]) return;
+    _mode = static_cast<keyturn::Mode>(_actionPicker.selectedItem.tag);
+    _words = static_cast<int>(_wordPicker.indexOfSelectedItem + 1);
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setInteger:static_cast<NSInteger>(_mode) forKey:@"mode"];
+    [defaults setInteger:_words forKey:@"phraseWords"];
+    [defaults setBool:_switchLayout.state == NSControlStateValueOn forKey:@"switchLayout"];
+    [_window performClose:nil];
+}
+
+- (BOOL)registerShortcut {
     const NSInteger modifier = _modifierPicker.indexOfSelectedItem;
     const NSInteger letter = _letterPicker.indexOfSelectedItem;
-    if (_hotKey && modifier == _modifier && letter == _letter) return;
+    if (_hotKey && modifier == _modifier && letter == _letter) return YES;
     EventHotKeyRef replacement = nullptr;
     if (!_handler || RegisterEventHotKey(letters[letter], modifiers[modifier], {signature, 1},
         GetApplicationEventTarget(), kEventHotKeyExclusive, &replacement) != noErr) {
         [_modifierPicker selectItemAtIndex:_modifier];
         [_letterPicker selectItemAtIndex:_letter];
         [self setStatus:_hotKey ? @"Shortcut unavailable. Your previous shortcut is still active." : nil];
-        return;
+        return NO;
     }
     if (_hotKey) UnregisterEventHotKey(_hotKey);
     _hotKey = replacement;
@@ -461,7 +557,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     _letter = letter;
     [NSUserDefaults.standardUserDefaults setInteger:modifier forKey:@"modifier"];
     [NSUserDefaults.standardUserDefaults setInteger:letter forKey:@"letter"];
-    [self setStatus:nil];
+    return YES;
 }
 
 - (void)setStatus:(NSString *)message {
@@ -472,15 +568,17 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
 - (void)refreshSettings {
     const auto mode = static_cast<keyturn::Mode>(_actionPicker.selectedItem.tag);
     _wordLimit.hidden = mode != keyturn::Mode::Phrase;
-    _permission.hidden = mode == keyturn::Mode::Clipboard || AXIsProcessTrusted();
-    NSString *shortcut = [NSString stringWithFormat:@"%@ + %@", _modifierPicker.titleOfSelectedItem,
-                                                     _letterPicker.titleOfSelectedItem];
+    _hint.hidden = !_wordLimit.hidden;
+    _switchState.stringValue = _switchLayout.state == NSControlStateValueOn ? @"On" : @"Off";
+    const BOOL trusted = AXIsProcessTrusted();
+    _permission.hidden = mode == keyturn::Mode::Clipboard || trusted;
+    NSString *shortcut = [NSString stringWithFormat:@"%@ + %@", [_modifierPicker itemTitleAtIndex:_modifier],
+                                                     [_letterPicker itemTitleAtIndex:_letter]];
     switch (mode) {
         case keyturn::Mode::Word:
             _instructions.stringValue = @"Fix the last word before the cursor. If you select text, KeyTurn fixes that instead.";
             break;
         case keyturn::Mode::Phrase:
-            _instructions.stringValue = @"Fix words before the cursor up to the limit. Selected text takes priority and has no word limit.";
             break;
         case keyturn::Mode::Sentence:
             _instructions.stringValue = @"Fix text back to a sentence ending, line break, tab or change of script. Selected text takes priority.";
@@ -498,9 +596,10 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSString *message = _message;
     if (!_hotKey) message = @"Shortcut unavailable. Choose a different combination.";
     else if (_layouts.size() < 2) message = @"Add at least two keyboard layouts in Keyboard Settings. Input methods are not supported.";
-    else if (!_permission.hidden) message = @"Allow KeyTurn in Accessibility to send Copy and Paste, or use Clipboard only.";
-    _menuStatus.title = message.length ? message : [@"Ready: " stringByAppendingString:shortcut];
-    _status.stringValue = _menuStatus.title;
+    NSString *access = @"Allow Accessibility for automatic replacement or choose Clipboard only.";
+    _menuStatus.title = message ? message : ((!trusted && _mode != keyturn::Mode::Clipboard)
+        ? access : [@"Ready: " stringByAppendingString:shortcut]);
+    _status.stringValue = message ? message : (_permission.hidden ? @"Runs in the menu bar." : access);
     [_window setContentSize:_window.contentView.fittingSize];
 }
 
@@ -603,8 +702,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     _held = pressed;
     if (!pressed || _busy) return;
     if (LMGetKbdType() != _keyboardType) [self loadLayouts];
-    const auto mode = static_cast<keyturn::Mode>(_actionPicker.selectedItem.tag);
-    _manual = mode == keyturn::Mode::Clipboard;
+    _manual = _mode == keyturn::Mode::Clipboard;
     if (_layouts.size() < 2 || (!_manual && !AXIsProcessTrusted())) {
         [self setStatus:nil];
         NSBeep();
@@ -622,8 +720,8 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
         _field = focusedField(_pid);
         _selection = selectedText(_field);
         _hasRange = _field && selectedRange(_field, _range);
-        if (!_selection.length && _hasRange && _range.length == 0 && mode != keyturn::Mode::Selection) {
-            _selection = recentText(_field, _range.location, mode, static_cast<int>(_wordPicker.indexOfSelectedItem + 1));
+        if (!_selection.length && _hasRange && _range.length == 0 && _mode != keyturn::Mode::Selection) {
+            _selection = recentText(_field, _range.location, _mode, _words);
             if (!_selection.length) {
                 [self finish:@"No accessible text before the cursor. Select text first or use Clipboard only."];
                 return;
@@ -760,13 +858,3 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     [NSDistributedNotificationCenter.defaultCenter removeObserver:self];
 }
 @end
-
-int main() {
-    @autoreleasepool {
-        NSApplication *app = NSApplication.sharedApplication;
-        __attribute__((objc_precise_lifetime)) KeyTurnDelegate *delegate = [KeyTurnDelegate new];
-        app.delegate = delegate;
-        [app run];
-    }
-    return 0;
-}

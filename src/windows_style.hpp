@@ -2,6 +2,7 @@
 
 #include "resource.h"
 #include "github_mark.h"
+#include "settings_theme.hpp"
 #include <windows.h>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -11,12 +12,16 @@
 #include <windowsx.h>
 
 namespace keyturn {
+constexpr COLORREF winColor(unsigned rgb) {
+    return RGB(rgb >> 16, (rgb >> 8) & 255, rgb & 255);
+}
+
 // Keep the dialog's native controls, tab order, mnemonics and accessibility providers.
 // Decorations use the same dialog units as windows.rc and no persistent drawing surface.
 class SettingsStyle {
-    static constexpr COLORREF canvas = RGB(243, 246, 251), card = RGB(255, 255, 255);
-    static constexpr COLORREF ink = RGB(24, 34, 51), secondary = RGB(76, 91, 111);
-    static constexpr COLORREF accent = RGB(18, 88, 186), edge = RGB(216, 224, 234);
+    static constexpr COLORREF canvas = winColor(theme::canvas), card = winColor(theme::card);
+    static constexpr COLORREF ink = winColor(theme::ink), secondary = winColor(theme::secondary);
+    static constexpr COLORREF accent = winColor(theme::accent), edge = winColor(theme::edge);
     HFONT title{}, strong{}, icons{};
     HICON github{};
     bool highContrast{};
@@ -103,7 +108,7 @@ class SettingsStyle {
             path.AddArc(a, c - d, d, d, 90, 90);
             path.CloseFigure();
             Gdiplus::Color color;
-            color.SetFromCOLORREF(active ? accent : RGB(173, 187, 206));
+            color.SetFromCOLORREF(active ? accent : winColor(theme::field));
             Gdiplus::Pen outline(color, weight);
             g.DrawPath(&outline, &path);
             color.SetFromCOLORREF(secondary);

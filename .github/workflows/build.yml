@@ -28,6 +28,13 @@ jobs:
           echo "artifact=$(cat build/artifact-name.txt)" >> "$GITHUB_OUTPUT"
       - run: cmake --build build --config Release --parallel
       - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Save AppKit settings preview
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mac-settings-preview
+          path: build/mac-settings.png
+          retention-days: 7
       - run: cmake --install build --prefix package --config Release
       - name: Package macOS app
         if: runner.os == 'macOS'
