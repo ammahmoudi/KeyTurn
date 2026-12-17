@@ -1,4 +1,5 @@
 #include "windows_input.hpp"
+#include "windows_caret.hpp"
 #include "layout.hpp"
 
 #include <algorithm>
@@ -80,10 +81,21 @@ bool sendChord(WORD key) {
     return SendInput(4, events, sizeof(INPUT)) == 4;
 }
 
+// After restoring the clipboard our dialog owns it. The next editor's Copy
+// can block on synchronous WM_DESTROYCLIPBOARD until we service sent messages.
+// Leave queued input and hotkeys alone while a correction is in flight.
+void waitForClipboard() {
+    if (MsgWaitForMultipleObjectsEx(0, nullptr, 5, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0) {
+        MSG msg;
+        PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+}
+
 struct Clipboard {
     bool open = false;
     explicit Clipboard(HWND owner) {
-        for (int i = 0; i < 12 && !(open = !!OpenClipboard(owner)); ++i) Sleep(5);
+        const auto deadline = GetTickCount64() + 100;
+        while (!(open = !!OpenClipboard(owner)) && GetTickCount64() < deadline) waitForClipboard();
     }
     ~Clipboard() { if (open) CloseClipboard(); }
 };
@@ -154,32 +166,44 @@ bool message(HWND handle, UINT msg, WPARAM w, LPARAM l, DWORD_PTR* result = null
 }
 
 // Standard Windows edit controls expose an exact selection and undoable replacement.
-// This path never touches the clipboard and leaves the corrected text selected.
+// Keep explicit selections selected for cycling. For a caret fix, resume typing.
 const wchar_t* editSelection(HWND window, HWND focus, const std::vector<Layout>& maps,
-                             size_t active, size_t& target) {
+                             size_t active, size_t& target, Mode mode) {
     DWORD first = 0, last = 0;
     DWORD_PTR count = 0;
     if (GetWindowLongPtrW(focus, GWL_STYLE) & (ES_PASSWORD | ES_READONLY)) return noText;
     if (!message(focus, EM_GETSEL, reinterpret_cast<WPARAM>(&first), reinterpret_cast<LPARAM>(&last)) ||
-        first >= last || !message(focus, WM_GETTEXTLENGTH, 0, 0, &count) || last > count || count > maxUnits)
+        first > last || !last || (first == last && mode == Mode::Selection) ||
+        !message(focus, WM_GETTEXTLENGTH, 0, 0, &count) || last > count || count > maxUnits)
         return noText;
     std::wstring buffer(count + 1, 0);
     if (!message(focus, WM_GETTEXT, buffer.size(), reinterpret_cast<LPARAM>(buffer.data()), &count) ||
         last > count) return noText;
-    const std::u16string text(buffer.data() + first, buffer.data() + last);
+    const bool caret = first == last;
+    const auto from = caret ? last - std::min<size_t>(last, contextLimit) : first;
+    const std::u16string context(buffer.data() + from, buffer.data() + last);
+    const auto start = caret ? recentStart(context, mode) : 0;
+    if (start == std::u16string_view::npos) return L"No recent word here. Select text to correct it.";
+    const auto text = std::u16string_view(context).substr(start);
     const auto result = convert(text, maps, active);
     target = result.target;
     if (result.text == text) return nullptr;
     DWORD beginNow = 0, endNow = 0;
     if (!sameFocus(window, focus) || !message(focus, EM_GETSEL, reinterpret_cast<WPARAM>(&beginNow),
-        reinterpret_cast<LPARAM>(&endNow)) || first != beginNow || last != endNow ||
-        !message(focus, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(result.text.c_str()))) return noText;
-    message(focus, EM_SETSEL, first, first + result.text.size());
+        reinterpret_cast<LPARAM>(&endNow)) || first != beginNow || last != endNow) return noText;
+    if (caret && !message(focus, EM_SETSEL, from + start, last)) return noText;
+    if (!message(focus, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(result.text.c_str()))) return noText;
+    if (!caret) message(focus, EM_SETSEL, first, first + result.text.size());
     return nullptr;
 }
 
-const wchar_t* viaClipboard(HWND owner, HWND window, HWND focus, bool clipboardOnly,
+const wchar_t* viaClipboard(HWND owner, HWND window, HWND focus, Mode mode,
                             const std::vector<Layout>& maps, size_t active, size_t& target) {
+    const bool clipboardOnly = mode == Mode::Clipboard;
+    CaretRange recent;
+    if (mode == Mode::Word || mode == Mode::Phrase) {
+        if (auto error = recent.select(window, focus, mode)) return error;
+    }
     Snapshot previous;
     DWORD sequence;
     if (!clipboardOnly) {
@@ -190,7 +214,8 @@ const wchar_t* viaClipboard(HWND owner, HWND window, HWND focus, bool clipboardO
             sequence = GetClipboardSequenceNumber();
         }
         if (!sameFocus(window, focus) || !sendChord('C')) return noText;
-        for (int i = 0; i < 80 && GetClipboardSequenceNumber() == sequence; ++i) Sleep(5);
+        const auto deadline = GetTickCount64() + 500;
+        while (GetClipboardSequenceNumber() == sequence && GetTickCount64() < deadline) waitForClipboard();
         if (GetClipboardSequenceNumber() == sequence) return noText;
     }
     bool changed = false;
@@ -206,6 +231,7 @@ const wchar_t* viaClipboard(HWND owner, HWND window, HWND focus, bool clipboardO
         }
         const auto text = clipboardText();
         if (text.empty()) error = clipboardOnly ? L"Copy some plain text first (up to 1 million characters)." : noText;
+        else if (!recent.expected.empty() && text != recent.expected) error = L"Selection changed. Nothing was pasted.";
         else {
             const auto result = convert(text, maps, active);
             target = result.target;
@@ -220,9 +246,13 @@ const wchar_t* viaClipboard(HWND owner, HWND window, HWND focus, bool clipboardO
             // its sequence. Capture the published sequence, not the open one.
             sequence = GetClipboardSequenceNumber();
             if (GetClipboardOwner() != owner) return clipboardBusy;
-            if (!sameFocus(window, focus) || GetClipboardSequenceNumber() != sequence || !sendChord('V'))
-                error = L"Focus or clipboard changed. Nothing was pasted.";
-            else Sleep(180); // Let asynchronous editors consume the paste before restoring formats.
+            if (!recent.unchanged() || !sameFocus(window, focus) ||
+                GetClipboardSequenceNumber() != sequence || !sendChord('V')) {
+                error = L"Selection, focus or clipboard changed. Nothing was pasted.";
+            } else {
+                recent.pasteSent = true;
+                Sleep(180); // Let asynchronous editors consume the paste before restoring formats.
+            }
         }
         previous.restore(owner, sequence);
     }
@@ -246,7 +276,8 @@ HWND focusedControl(HWND window) {
     return info.hwndFocus;
 }
 
-const wchar_t* correct(HWND owner, HWND window, HWND focus, bool clipboardOnly) {
+const wchar_t* correct(HWND owner, HWND window, HWND focus, Mode mode) {
+    const bool clipboardOnly = mode == Mode::Clipboard;
     if (!window || (!clipboardOnly && (!focus || window == owner))) return noText;
     const auto handles = keyboards();
     if (handles.size() < 2) return L"Add a second keyboard layout in Windows Settings.";
@@ -265,8 +296,8 @@ const wchar_t* correct(HWND owner, HWND window, HWND focus, bool clipboardOnly) 
         !wcscmp(frame, L"CASCADIA_HOSTING_WINDOW_CLASS"))) return L"Use Clipboard only in a terminal.";
     size_t target = active;
     const auto error = !clipboardOnly && !_wcsicmp(control, L"Edit")
-        ? editSelection(window, focus, maps, active, target)
-        : viaClipboard(owner, window, focus, clipboardOnly, maps, active, target);
+        ? editSelection(window, focus, maps, active, target, mode)
+        : viaClipboard(owner, window, focus, mode, maps, active, target);
     if (!error && sameFocus(window, focus))
         PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(handles[target]));
     return error;

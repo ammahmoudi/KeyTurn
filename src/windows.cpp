@@ -17,10 +17,23 @@ constexpr UINT modifiers[] = { MOD_CONTROL | MOD_ALT, MOD_CONTROL | MOD_SHIFT,
     MOD_ALT | MOD_SHIFT, MOD_CONTROL | MOD_ALT | MOD_SHIFT };
 constexpr const wchar_t* labels[] = {L"Ctrl + Alt", L"Ctrl + Shift", L"Alt + Shift", L"Ctrl + Alt + Shift"};
 
+using keyturn::Mode;
+struct Action {
+    Mode mode;
+    const wchar_t* label;
+    const wchar_t* hint;
+};
+constexpr Action actions[] = {
+    {Mode::Word, L"Last word", L"Fix the word before the cursor. If you select text, only the selection changes."},
+    {Mode::Phrase, L"Recent phrase", L"Fix up to 8 words before the cursor, stopping at a sentence or script change. A selection takes priority."},
+    {Mode::Selection, L"Selection only", L"Select text in an editor, then press and release the shortcut to fix it."},
+    {Mode::Clipboard, L"Clipboard only", L"Copy text, press the shortcut, then paste it yourself. This replaces the text on your clipboard."}
+};
+
 struct Settings {
     DWORD modifier = 0;
     DWORD key = 'K' - 'A';
-    DWORD clipboard = 0;
+    Mode mode = Mode::Word;
     UINT vk() const { return key < 26 ? 'A' + key : VK_F1 + key - 26; }
 };
 Settings current;
@@ -65,16 +78,15 @@ void notify(const wchar_t* message) {
 }
 
 void updateHint(HWND hwnd) {
-    const auto clipboard = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE)) == 1;
-    SetDlgItemTextW(hwnd, IDC_HINT, clipboard
-        ? L"Copy text, press the shortcut, then paste it yourself. This replaces the text on your clipboard."
-        : L"Select text in an editor, then press and release the shortcut. KeyTurn replaces it using the next layout.");
+    const auto index = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE));
+    SetDlgItemTextW(hwnd, IDC_HINT, actions[index].hint);
 }
 
 void showSettings(HWND hwnd) {
     ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_MODIFIERS), current.modifier);
     ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_KEY), current.key);
-    ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_MODE), current.clipboard);
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(actions)); ++i)
+        if (actions[i].mode == current.mode) ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_MODE), i);
     CheckDlgButton(hwnd, IDC_STARTUP, startEnabled() ? BST_CHECKED : BST_UNCHECKED);
     updateHint(hwnd);
     SetDlgItemTextW(hwnd, IDC_LAYOUTS, keyturn::layoutNames().c_str());
@@ -92,7 +104,7 @@ void save(HWND hwnd) {
     Settings choice;
     choice.modifier = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODIFIERS));
     choice.key = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_KEY));
-    choice.clipboard = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE));
+    choice.mode = actions[ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE))].mode;
     const bool changed = !binding || current.modifier != choice.modifier || current.key != choice.key;
     const int next = binding == 1 ? 2 : 1;
     if (changed && !bind(hwnd, choice, next)) {
@@ -131,11 +143,11 @@ void initialize(HWND hwnd) {
         else swprintf_s(label, L"F%d", i - 25);
         ComboBox_AddString(GetDlgItem(hwnd, IDC_KEY), label);
     }
-    ComboBox_AddString(GetDlgItem(hwnd, IDC_MODE), L"Replace selected text");
-    ComboBox_AddString(GetDlgItem(hwnd, IDC_MODE), L"Clipboard only");
+    for (const auto& action : actions) ComboBox_AddString(GetDlgItem(hwnd, IDC_MODE), action.label);
     DWORD size = sizeof(current);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, L"Settings", RRF_RT_REG_BINARY, nullptr, &current, &size) ||
-        size != sizeof(current) || current.modifier >= ARRAYSIZE(modifiers) || current.key >= 37 || current.clipboard > 1)
+        size != sizeof(current) || current.modifier >= ARRAYSIZE(modifiers) || current.key >= 37 ||
+        static_cast<unsigned>(current.mode) >= ARRAYSIZE(actions))
         current = Settings{};
     if (bind(hwnd, current, 1)) binding = 1;
 }
@@ -191,7 +203,7 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
                  GetAsyncKeyState(current.vk())) & 0x8000) return TRUE;
             KillTimer(hwnd, 1);
             if (focus == keyturn::focusedControl(target)) {
-                if (auto error = keyturn::correct(hwnd, target, focus, current.clipboard != 0)) notify(error);
+                if (auto error = keyturn::correct(hwnd, target, focus, current.mode)) notify(error);
             }
         } else KillTimer(hwnd, 1);
         target = nullptr;

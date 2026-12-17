@@ -3,7 +3,9 @@
 #import <ApplicationServices/ApplicationServices.h>
 
 #include "layout.hpp"
+#include "recent.hpp"
 
+#include <algorithm>
 #include <iterator>
 
 namespace {
@@ -94,8 +96,18 @@ id focusedField(pid_t pid) {
     AXUIElementSetMessagingTimeout(app, 0.3f);
     id field = attribute(app, kAXFocusedUIElementAttribute);
     CFRelease(app);
-    if (field) AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)field, 0.3f);
-    return field;
+    if (!field) return nil;
+    AXUIElementRef element = (__bridge AXUIElementRef)field;
+    AXUIElementSetMessagingTimeout(element, 0.3f);
+
+    // Check before reading even the selected text. Ordinary fields may have no subrole.
+    CFTypeRef subrole = nullptr;
+    AXError error = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute, &subrole);
+    if (error == kAXErrorAttributeUnsupported || error == kAXErrorNoValue) return field;
+    if (error != kAXErrorSuccess) return nil;
+    const bool secure = CFEqual(subrole, kAXSecureTextFieldSubrole);
+    CFRelease(subrole);
+    return secure ? nil : field;
 }
 
 NSString *selectedText(id field) {
@@ -108,6 +120,37 @@ bool selectedRange(id field, CFRange& range) {
     id value = attribute((__bridge AXUIElementRef)field, kAXSelectedTextRangeAttribute);
     return value && CFGetTypeID((__bridge CFTypeRef)value) == AXValueGetTypeID() &&
            AXValueGetValue((__bridge AXValueRef)value, kAXValueTypeCFRange, &range);
+}
+
+bool setSelectedRange(id field, CFRange range) {
+    AXValueRef value = AXValueCreate(kAXValueTypeCFRange, &range);
+    if (!value) return false;
+    AXError error = AXUIElementSetAttributeValue((__bridge AXUIElementRef)field, kAXSelectedTextRangeAttribute, value);
+    CFRelease(value);
+    return error == kAXErrorSuccess;
+}
+
+NSString *textForRange(id field, CFRange range) {
+    AXValueRef parameter = AXValueCreate(kAXValueTypeCFRange, &range);
+    if (!parameter) return nil;
+    CFTypeRef value = nullptr;
+    AXError error = AXUIElementCopyParameterizedAttributeValue((__bridge AXUIElementRef)field,
+        kAXStringForRangeParameterizedAttribute, parameter, &value);
+    CFRelease(parameter);
+    if (error != kAXErrorSuccess) return nil;
+    NSString *text = CFBridgingRelease(value);
+    return [text isKindOfClass:NSString.class] && text.length == static_cast<NSUInteger>(range.length) ? text : nil;
+}
+
+NSString *recentText(id field, CFIndex caret, keyturn::Mode mode) {
+    if (caret <= 0 || caret == NSNotFound) return nil;
+    const CFIndex length = std::min<CFIndex>(caret, keyturn::contextLimit);
+    NSString *context = textForRange(field, CFRangeMake(caret - length, length));
+    if (!context) return nil;
+    char16_t buffer[keyturn::contextLimit];
+    [context getCharacters:reinterpret_cast<unichar *>(buffer) range:NSMakeRange(0, context.length)];
+    const auto start = keyturn::recentStart({buffer, context.length}, mode);
+    return start == std::u16string_view::npos ? nil : [context substringFromIndex:start];
 }
 
 // Pasteboard items from another owner expire on Copy. Materialize all representations first.
@@ -163,8 +206,8 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSMenuItem *_menuStatus;
     NSString *_message;
     NSWindow *_window;
-    NSPopUpButton *_modifierPicker, *_letterPicker;
-    NSButton *_clipboardOnly, *_permission;
+    NSPopUpButton *_modifierPicker, *_letterPicker, *_actionPicker;
+    NSButton *_permission;
     NSTextField *_instructions, *_layoutNames, *_status;
     EventHotKeyRef _hotKey;
     EventHandlerRef _handler;
@@ -182,7 +225,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     id _field;
     NSString *_selection;
     CFRange _range;
-    BOOL _hasRange;
+    BOOL _hasRange, _autoSelected;
     NSArray<NSPasteboardItem *> *_saved;
     NSInteger _beforeCopy, _ownedChange;
     NSTimeInterval _deadline;
@@ -200,7 +243,12 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     _item.menu = menu;
 
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    [defaults registerDefaults:@{@"letter": @10}];
+    if ([defaults objectForKey:@"clipboardOnly"]) {
+        if (![defaults objectForKey:@"mode"] && [defaults boolForKey:@"clipboardOnly"])
+            [defaults setInteger:static_cast<NSInteger>(keyturn::Mode::Clipboard) forKey:@"mode"];
+        [defaults removeObjectForKey:@"clipboardOnly"];
+    }
+    [defaults registerDefaults:@{@"letter": @10, @"mode": @(static_cast<NSInteger>(keyturn::Mode::Word))}];
     _modifier = [defaults integerForKey:@"modifier"];
     _letter = [defaults integerForKey:@"letter"];
     if (static_cast<size_t>(_modifier) >= std::size(modifiers)) _modifier = 0;
@@ -237,12 +285,22 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     }
     NSTextField *shortcut = [NSTextField labelWithString:@"Global shortcut"];
     shortcut.font = [NSFont boldSystemFontOfSize:13];
-    NSTextField *hint = [NSTextField labelWithString:@"Key positions follow the US keyboard."];
+    NSTextField *hint = [NSTextField labelWithString:@"Press and release the keys. Positions follow the US keyboard."];
     hint.textColor = NSColor.secondaryLabelColor;
     hint.font = [NSFont systemFontOfSize:12];
-    _clipboardOnly = [NSButton checkboxWithTitle:@"Clipboard only" target:self action:@selector(changeMode:)];
-    _clipboardOnly.state = [NSUserDefaults.standardUserDefaults boolForKey:@"clipboardOnly"]
-                          ? NSControlStateValueOn : NSControlStateValueOff;
+    NSTextField *action = [NSTextField labelWithString:@"Action"];
+    action.font = shortcut.font;
+    _actionPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [_actionPicker addItemsWithTitles:@[@"Last word", @"Recent phrase", @"Selection only", @"Clipboard only"]];
+    constexpr keyturn::Mode modes[] = {keyturn::Mode::Word, keyturn::Mode::Phrase,
+                                       keyturn::Mode::Selection, keyturn::Mode::Clipboard};
+    for (size_t i = 0; i < std::size(modes); ++i)
+        [_actionPicker itemAtIndex:i].tag = static_cast<NSInteger>(modes[i]);
+    if (![_actionPicker selectItemWithTag:[NSUserDefaults.standardUserDefaults integerForKey:@"mode"]])
+        [_actionPicker selectItemAtIndex:0];
+    _actionPicker.accessibilityLabel = action.stringValue;
+    _actionPicker.target = self;
+    _actionPicker.action = @selector(changeMode:);
     _instructions = paragraph();
     _permission = [NSButton buttonWithTitle:@"Allow Accessibility…" target:self action:@selector(requestAccess:)];
     NSTextField *layouts = [NSTextField labelWithString:@"Keyboard layouts"];
@@ -256,7 +314,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSButton *done = [NSButton buttonWithTitle:@"Done" target:_window action:@selector(performClose:)];
     done.keyEquivalent = @"\r";
     NSStackView *stack = [NSStackView stackViewWithViews:@[
-        row(@[shortcut, _modifierPicker, _letterPicker]), hint, _clipboardOnly, _instructions, _permission,
+        row(@[shortcut, _modifierPicker, _letterPicker]), hint, row(@[action, _actionPicker]), _instructions, _permission,
         row(@[layouts, keyboard]), _layoutNames, divider, _status, done]];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
     stack.alignment = NSLayoutAttributeLeading;
@@ -298,7 +356,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
 }
 
 - (void)changeMode:(id)sender {
-    [NSUserDefaults.standardUserDefaults setBool:_clipboardOnly.state == NSControlStateValueOn forKey:@"clipboardOnly"];
+    [NSUserDefaults.standardUserDefaults setInteger:_actionPicker.selectedItem.tag forKey:@"mode"];
     [self setStatus:nil];
 }
 
@@ -330,13 +388,24 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
 }
 
 - (void)refreshSettings {
-    BOOL manual = _clipboardOnly.state == NSControlStateValueOn;
-    _permission.hidden = manual || AXIsProcessTrusted();
+    const auto mode = static_cast<keyturn::Mode>(_actionPicker.selectedItem.tag);
+    _permission.hidden = mode == keyturn::Mode::Clipboard || AXIsProcessTrusted();
     NSString *shortcut = [NSString stringWithFormat:@"%@ + %@", _modifierPicker.titleOfSelectedItem,
                                                      _letterPicker.titleOfSelectedItem];
-    _instructions.stringValue = [NSString stringWithFormat:manual
-        ? @"Copy text, press %@, then paste the corrected plain text yourself. No Accessibility access needed."
-        : @"Select text in an editable field, press %@ and release the keys. KeyTurn copies and replaces the selection as plain text.", shortcut];
+    switch (mode) {
+        case keyturn::Mode::Word:
+            _instructions.stringValue = @"Fix the last word before the cursor. If you select text, KeyTurn fixes that instead.";
+            break;
+        case keyturn::Mode::Phrase:
+            _instructions.stringValue = @"Fix up to eight words before the cursor. If you select text, KeyTurn fixes that instead.";
+            break;
+        case keyturn::Mode::Selection:
+            _instructions.stringValue = @"Select text in an editable field first. KeyTurn replaces it as plain text.";
+            break;
+        case keyturn::Mode::Clipboard:
+            _instructions.stringValue = @"Copy text, press the shortcut, then paste the corrected plain text. No Accessibility access needed.";
+            break;
+    }
     NSString *message = _message;
     if (!_hotKey) message = @"Shortcut unavailable. Choose a different combination.";
     else if (_layouts.size() < 2) message = @"Add at least two keyboard layouts in Keyboard Settings. Input methods are not supported.";
@@ -387,14 +456,39 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     return NSNotFound;
 }
 
-- (BOOL)sameSelection {
+- (BOOL)sameField {
     id field = focusedField(_pid);
+    return field && CFEqual((__bridge CFTypeRef)_field, (__bridge CFTypeRef)field);
+}
+
+- (BOOL)sameSelection {
     CFRange range;
-    return field && CFEqual((__bridge CFTypeRef)_field, (__bridge CFTypeRef)field) &&
-           (!_hasRange || (selectedRange(field, range) && range.location == _range.location &&
+    return [self sameField] &&
+           (!_hasRange || (selectedRange(_field, range) && range.location == _range.location &&
                            range.length == _range.length)) &&
-           [_selection isEqualToString:selectedText(field)] &&
+           [_selection isEqualToString:selectedText(_field)] &&
            NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == _pid;
+}
+
+- (BOOL)selectRecent {
+    // The shortcut may have been held or the clipboard snapshot may have taken time.
+    const CFIndex length = static_cast<CFIndex>(_selection.length);
+    const CFRange target = CFRangeMake(_range.location - length, length);
+    CFRange caret;
+    if (![self sameField] || ![_selection isEqualToString:textForRange(_field, target)] ||
+        !selectedRange(_field, caret) || caret.length != 0 || caret.location != _range.location ||
+        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != _pid ||
+        !setSelectedRange(_field, target)) return NO;
+    _range = target;
+    _autoSelected = YES;
+    return YES;
+}
+
+- (void)restoreCaret {
+    // Normal Paste collapses the selection. Only undo a selection we still own.
+    if (_autoSelected && [self sameSelection])
+        setSelectedRange(_field, CFRangeMake(_range.location + _range.length, 0));
+    _autoSelected = NO;
 }
 
 - (BOOL)restoreClipboard {
@@ -405,6 +499,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
 }
 
 - (void)finish:(NSString *)message {
+    [self restoreCaret];
     if (![self restoreClipboard]) message = @"Could not restore the previous clipboard.";
     _saved = nil;
     _field = nil;
@@ -419,7 +514,8 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     _held = pressed;
     if (!pressed || _busy) return;
     if (LMGetKbdType() != _keyboardType) [self loadLayouts];
-    _manual = _clipboardOnly.state == NSControlStateValueOn;
+    const auto mode = static_cast<keyturn::Mode>(_actionPicker.selectedItem.tag);
+    _manual = mode == keyturn::Mode::Clipboard;
     if (_layouts.size() < 2 || (!_manual && !AXIsProcessTrusted())) {
         [self setStatus:nil];
         NSBeep();
@@ -437,7 +533,13 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
         _field = focusedField(_pid);
         _selection = selectedText(_field);
         _hasRange = _field && selectedRange(_field, _range);
-        if (!_selection.length || (_hasRange && _range.length <= 0)) {
+        if (!_selection.length && _hasRange && _range.length == 0 && mode != keyturn::Mode::Selection) {
+            _selection = recentText(_field, _range.location, mode);
+            if (!_selection.length) {
+                [self finish:@"No accessible text before the cursor. Select text first or use Clipboard only."];
+                return;
+            }
+        } else if (!_selection.length || (_hasRange && _range.length <= 0)) {
             [self finish:@"No accessible selection. Select text first or use Clipboard only."];
             return;
         }
@@ -465,6 +567,10 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     _saved = snapshot(board);
     if (!_saved) {
         [self finish:@"Cannot save this clipboard. Try Clipboard only."];
+        return;
+    }
+    if (_hasRange && _range.length == 0 && ![self selectRecent]) {
+        [self finish:@"Could not select the text before the cursor. Select it yourself and try again."];
         return;
     }
     if (![self sameSelection] || _active != [self activeLayout] || _reloadPending || modifiersDown() ||
@@ -528,6 +634,10 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
             [self finish:@"Paste cancelled. Keep the same text selected and try again."];
             return;
         }
+        if (_autoSelected) {
+            _selection = replacement;
+            _range.length = static_cast<CFIndex>(replacement.length);
+        }
     }
     const size_t target = result.target;
     if (_manual || !changed) {
@@ -553,6 +663,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self restoreCaret];
     [self restoreClipboard];
     if (_hotKey) UnregisterEventHotKey(_hotKey);
     if (_handler) RemoveEventHandler(_handler);

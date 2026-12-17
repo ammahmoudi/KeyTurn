@@ -1,13 +1,17 @@
 #include "layout.hpp"
+#include "recent.hpp"
 
+#include <atspi/atspi.h>
 #include <gtk/gtk.h>
 #include <gdk/gdkx.h>
 #include <X11/XKBlib.h>
+#include <X11/Xatom.h>
 #include <X11/extensions/XTest.h>
 #include <X11/keysym.h>
 #include <xkbcommon/xkbcommon.h>
 
 #include <algorithm>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <utility>
@@ -15,8 +19,15 @@
 
 namespace {
 using keyturn::Layout;
+using keyturn::Mode;
 using Strings = std::vector<std::string>;
 using Text = std::unique_ptr<gchar, decltype(&g_free)>;
+using Utf16 = std::unique_ptr<gunichar2, decltype(&g_free)>;
+
+struct Unref {
+    void operator()(gpointer object) const { g_object_unref(object); }
+};
+template<class T> using Object = std::unique_ptr<T, Unref>;
 
 // Linux evdev keycodes + XKB's offset. Exclude navigation, keypad and space.
 bool typingKey(unsigned code) {
@@ -160,6 +171,126 @@ Strings desktopSources() {
 constexpr unsigned modifiers[] = {ControlMask | Mod1Mask, ControlMask | ShiftMask, Mod4Mask | ShiftMask};
 constexpr const char* modifierNames[] = {"Ctrl + Alt", "Ctrl + Shift", "Super + Shift"};
 
+struct Action {
+    Mode mode;
+    const char* title;
+    const char* hint;
+};
+
+constexpr Action actions[] = {
+    {Mode::Word, "Last word", "Fix the last word before the caret. Selected text takes priority."},
+    {Mode::Phrase, "Recent phrase", "Fix up to eight words before the caret. Selected text takes priority."},
+    {Mode::Selection, "Selection only", "Select the text to fix, then press and release the shortcut."},
+    {Mode::Clipboard, "Clipboard only", "Copy text, press the shortcut, then paste the converted text."},
+};
+
+constexpr const char* noCaret = "No accessible caret. Select text first or use Clipboard only.";
+
+// An X11 client may direct focus to an inner window rather than its toplevel.
+guint windowPid(GdkDisplay* display, Window window) {
+    auto* x = GDK_DISPLAY_XDISPLAY(display);
+    Atom property = gdk_x11_get_xatom_by_name_for_display(display, "_NET_WM_PID");
+    guint pid = 0;
+    gdk_x11_display_error_trap_push(display);
+    while (window && window != DefaultRootWindow(x)) {
+        Atom type;
+        int format;
+        unsigned long count, remaining;
+        unsigned char* data = nullptr;
+        if (XGetWindowProperty(x, window, property, 0, 1, False, XA_CARDINAL, &type,
+                               &format, &count, &remaining, &data) != Success) break;
+        if (type == XA_CARDINAL && format == 32 && count == 1)
+            pid = *reinterpret_cast<unsigned long*>(data);
+        XFree(data);
+        if (pid) break;
+        Window root, parent, *children;
+        unsigned n;
+        if (!XQueryTree(x, window, &root, &parent, &children, &n)) break;
+        XFree(children);
+        window = parent;
+    }
+    return gdk_x11_display_error_trap_pop(display) ? 0 : pid;
+}
+
+bool focusedEditor(AtspiAccessible* object) {
+    Object<AtspiStateSet> states(atspi_accessible_get_state_set(object));
+    return states && atspi_state_set_contains(states.get(), ATSPI_STATE_FOCUSED) &&
+           atspi_state_set_contains(states.get(), ATSPI_STATE_EDITABLE);
+}
+
+// Search only the foreground process, on demand. Bound the work even for
+// applications exposing very large or cyclic accessibility trees.
+Object<AtspiAccessible> findEditor(AtspiAccessible* root, gint64 until, int depth = 0) {
+    if (depth >= 64 || g_get_monotonic_time() >= until) return {};
+    int count = atspi_accessible_get_child_count(root, nullptr);
+    for (int i = 0; i < count && g_get_monotonic_time() < until; ++i) {
+        Object<AtspiAccessible> child(atspi_accessible_get_child_at_index(root, i, nullptr));
+        if (!child) continue;
+        if (focusedEditor(child.get())) return child;
+        if (auto match = findEditor(child.get(), until, depth + 1)) return match;
+    }
+    return {};
+}
+
+struct Accessibility {
+    int status = -1;
+
+    ~Accessibility() {
+        if (status == 0) atspi_exit();
+    }
+
+    Object<AtspiAccessible> editorFor(guint pid) {
+        if (!pid) return {};
+        if (status < 0) {
+            status = atspi_init();
+            if (status == 0) atspi_set_timeout(300, 300);
+        }
+        if (status != 0 && status != 1) return {};
+        Object<AtspiAccessible> desktop(atspi_get_desktop(0));
+        if (!desktop) return {};
+        auto until = g_get_monotonic_time() + 350 * G_TIME_SPAN_MILLISECOND;
+        int count = atspi_accessible_get_child_count(desktop.get(), nullptr);
+        for (int i = 0; i < count && g_get_monotonic_time() < until; ++i) {
+            Object<AtspiAccessible> app(atspi_accessible_get_child_at_index(desktop.get(), i, nullptr));
+            if (app && atspi_accessible_get_process_id(app.get(), nullptr) == pid)
+                return findEditor(app.get(), until);
+        }
+        return {};
+    }
+};
+
+int selectionCount(AtspiText* text) {
+    // GetNSelections can also return zero on a bus error.
+    GError* error = nullptr;
+    int count = atspi_text_get_n_selections(text, &error);
+    if (!error) return count;
+    g_error_free(error);
+    return -1;
+}
+
+struct RecentRange {
+    Object<AtspiText> field;
+    Utf16 context{nullptr, g_free};
+    std::u16string_view suffix;
+    int first = 0, last = 0;
+
+    bool matches() const {
+        auto* object = ATSPI_ACCESSIBLE(field.get());
+        atspi_accessible_clear_cache(object);
+        if (!focusedEditor(object) || selectionCount(field.get()) != 1) return false;
+        GError* error = nullptr;
+        std::unique_ptr<AtspiRange, decltype(&g_free)> range(atspi_text_get_selection(field.get(), 0, &error), g_free);
+        bool match = !error && range && range->start_offset == first && range->end_offset == last;
+        g_clear_error(&error);
+        return match;
+    }
+
+    void cancel() {
+        if (field && matches()) atspi_text_set_caret_offset(field.get(), last, nullptr);
+        *this = {};
+    }
+};
+
 GtkWidget* label(const char* text) {
     auto* widget = gtk_label_new(text);
     gtk_label_set_xalign(GTK_LABEL(widget), 0);
@@ -175,7 +306,7 @@ class App {
     GdkKeymap* map = nullptr;
     GtkClipboard* clipboard = nullptr;
     GtkWidget *window = nullptr, *layouts = nullptr, *status = nullptr, *instructions = nullptr;
-    GtkWidget *modifier = nullptr, *letter = nullptr, *clipOnly = nullptr, *overrideList = nullptr;
+    GtkWidget *modifier = nullptr, *letter = nullptr, *action = nullptr, *overrideList = nullptr;
     GtkWidget *source = nullptr, *options = nullptr;
     GKeyFile* config = g_key_file_new();
     std::string configPath = std::string(g_get_user_config_dir()) + "/keyturn/settings.ini";
@@ -197,6 +328,12 @@ class App {
     bool hadText = false, emptyBeforeCopy = false, selection = false, hideAfter = false;
     bool updatingSource = false;
     unsigned generation = 0;
+    Accessibility accessibility;
+    RecentRange recent;
+
+    const Action& currentAction() const {
+        return actions[gtk_combo_box_get_active(GTK_COMBO_BOX(action))];
+    }
 
     void message(const std::string& text) {
         gtk_label_set_text(GTK_LABEL(status), text.c_str());
@@ -205,6 +342,7 @@ class App {
     void finish(const std::string& text) {
         if (timer) g_source_remove(timer);
         timer = 0;
+        recent.cancel();
         phase = Phase::Idle;
         saved.clear();
         gtk_widget_set_sensitive(options, TRUE);
@@ -230,6 +368,61 @@ class App {
 
     bool safeToType() const {
         return focus != None && focus != PointerRoot && focused() == focus && released();
+    }
+
+    const char* prepareSelection() {
+        auto mode = currentAction().mode;
+        if (mode == Mode::Selection) return nullptr;
+
+        guint pid = windowPid(display, focus);
+        auto object = accessibility.editorFor(pid);
+        if (!object) {
+            // Without AT-SPI, keep the normal copy path for X11 selections,
+            // not an editor's "copy whole line" when no text is selected.
+            Window primary = XGetSelectionOwner(x, XA_PRIMARY);
+            if (!primary) return noCaret;
+            guint ownerPid = windowPid(display, primary);
+            return pid && ownerPid && ownerPid != pid ? noCaret : nullptr;
+        }
+        atspi_accessible_clear_cache(object.get());
+        if (!focusedEditor(object.get())) return "Focus changed. Nothing copied.";
+        auto role = atspi_accessible_get_role(object.get(), nullptr);
+        if (role == ATSPI_ROLE_PASSWORD_TEXT) return "KeyTurn cannot edit password fields.";
+        if (role == ATSPI_ROLE_INVALID || role == ATSPI_ROLE_TERMINAL) return noCaret;
+        Object<AtspiText> field(atspi_accessible_get_text_iface(object.get()));
+        if (!field) return noCaret;
+        int selections = selectionCount(field.get());
+        if (selections > 0) return nullptr;
+        if (selections < 0) return noCaret;
+
+        int caret = atspi_text_get_caret_offset(field.get(), nullptr);
+        if (caret < 0) return noCaret;
+        constexpr const char* nothing = "No word before the caret. Select the text to fix.";
+        if (!caret) return nothing;
+        int count = std::min(caret, int(keyturn::contextLimit));
+        Text prefix(atspi_text_get_text(field.get(), caret - count, caret, nullptr), g_free);
+        if (!prefix || g_utf8_strlen(prefix.get(), -1) != count) return noCaret;
+
+        // AT-SPI counts Unicode characters, while recentStart uses UTF-16 units.
+        glong size = 0;
+        recent.context.reset(g_utf8_to_utf16(prefix.get(), -1, nullptr, &size, nullptr));
+        if (!recent.context) return noCaret;
+        std::u16string_view before(reinterpret_cast<const char16_t*>(recent.context.get()), size);
+        if (before.size() > keyturn::contextLimit) before.remove_prefix(before.size() - keyturn::contextLimit);
+        auto start = keyturn::recentStart(before, mode);
+        if (start == before.npos) return nothing;
+        recent.suffix = before.substr(start);
+        int length = std::count_if(recent.suffix.begin(), recent.suffix.end(),
+                                   [](char16_t c) { return c < 0xdc00 || c > 0xdfff; });
+        recent.first = caret - length;
+        recent.last = caret;
+        if (!safeToType() || !focusedEditor(object.get()) ||
+            atspi_text_get_caret_offset(field.get(), nullptr) != caret || selectionCount(field.get()) != 0)
+            return "Focus or selection changed. Nothing copied.";
+        if (!atspi_text_add_selection(field.get(), recent.first, caret, nullptr)) return noCaret;
+        recent.field = std::move(field);
+        if (!recent.matches()) return "Could not select the text. Select it first or use Clipboard only.";
+        return nullptr;
     }
 
     bool sendControl(KeySym sym) {
@@ -304,7 +497,8 @@ class App {
             else if (g_get_monotonic_time() < deadline) schedule(phase, 25);
             else finish(x ? "Release the shortcut and try again." : "Focus KeyTurn, then choose Convert clipboard.");
         } else if (phase == Phase::Copy) {
-            finish("No fresh copy. Select text in an app that supports Ctrl+Insert, or use Clipboard only.");
+            finish(!recent.field && currentAction().mode != Mode::Selection ? noCaret :
+                   "No fresh copy. Select text in an app that supports Ctrl+Insert, or use Clipboard only.");
         } else {
             finish("Clipboard request timed out. Try again.");
         }
@@ -331,6 +525,9 @@ class App {
         if (phase == Phase::Save) {
             hadText = text != nullptr;
             if (hadText) saved = text;
+            if (!safeToType()) return finish("Focus or modifiers changed. Nothing copied.");
+            if (const char* error = prepareSelection()) return finish(error);
+            if (XGetSelectionOwner(x, clipboardAtom) != owner) return finish("Clipboard changed. Try again.");
             copyTime = gdk_x11_get_server_time(gtk_widget_get_window(window));
             schedule(Phase::Copy, 1200);
             // Ctrl+Insert avoids sending an interrupt to a terminal.
@@ -348,9 +545,13 @@ class App {
         std::size_t active = x ? state.group : gtk_combo_box_get_active(GTK_COMBO_BOX(source));
         if (active >= keyboard.layouts.size()) return finish("Keyboard layouts changed. Try again.");
         glong size = 0;
-        std::unique_ptr<gunichar2, decltype(&g_free)> input(g_utf8_to_utf16(text, -1, nullptr, &size, nullptr), g_free);
+        Utf16 input(g_utf8_to_utf16(text, -1, nullptr, &size, nullptr), g_free);
         if (!input) return finish("The clipboard text is not valid UTF-8.");
         std::u16string_view original(reinterpret_cast<const char16_t*>(input.get()), size);
+        if (recent.field && (original != recent.suffix || !recent.matches())) {
+            restore();
+            return finish("Text or selection changed. Nothing pasted.");
+        }
         auto result = keyturn::convert(original, keyboard.layouts, active);
         bool changed = result.text != original;
         if (selection && !safeToType()) {
@@ -369,6 +570,9 @@ class App {
                     restore();
                     return finish("Focus or modifiers changed. Nothing pasted.");
                 }
+                // The editor collapses the replacement on paste. Never move
+                // the caret again once the user can resume typing.
+                recent = {};
             } else gtk_clipboard_set_text(clipboard, output.get(), -1);
         }
         std::string report = keyboard.names[result.source] + " → " + keyboard.names[result.target];
@@ -404,7 +608,7 @@ class App {
             present();
             return;
         }
-        selection = fromGrab && !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(clipOnly));
+        selection = fromGrab && currentAction().mode != Mode::Clipboard;
         hideAfter = !x && !gtk_widget_get_visible(window);
         gtk_widget_set_sensitive(options, FALSE);
         deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
@@ -455,7 +659,10 @@ class App {
         if (x) {
             g_key_file_set_integer(config, "X11", "key", gtk_combo_box_get_active(GTK_COMBO_BOX(letter)) + 'A');
             g_key_file_set_integer(config, "X11", "modifiers", gtk_combo_box_get_active(GTK_COMBO_BOX(modifier)));
-            if (canSimulate) g_key_file_set_boolean(config, "X11", "clipboard", gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(clipOnly)));
+            if (canSimulate) {
+                g_key_file_set_integer(config, "X11", "mode", int(currentAction().mode));
+                g_key_file_remove_key(config, "X11", "clipboard", nullptr);
+            }
         } else {
             if (applyLayouts)
                 g_key_file_set_string(config, "Wayland", "layouts", gtk_entry_get_text(GTK_ENTRY(overrideList)));
@@ -473,9 +680,10 @@ class App {
         if (x) {
             keyboard.readLive(map, x);
             bind();
-            gtk_label_set_text(GTK_LABEL(instructions), gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(clipOnly))
-                ? "Copy text, press the shortcut, then paste the converted text."
-                : "Select text, press the shortcut and release the keys. KeyTurn uses Ctrl+Insert and Ctrl+V. Only plain clipboard text can be restored.");
+            std::string hint = currentAction().hint;
+            if (currentAction().mode != Mode::Clipboard)
+                hint += " Uses Ctrl+Insert and Ctrl+V. Only plain clipboard text can be restored.";
+            gtk_label_set_text(GTK_LABEL(instructions), hint.c_str());
         } else {
             Text custom(g_key_file_get_string(config, "Wayland", "layouts", nullptr), g_free);
             if (custom && *g_strstrip(custom.get())) {
@@ -530,20 +738,38 @@ class App {
             int key = g_key_file_get_integer(config, "X11", "key", nullptr);
             gtk_combo_box_set_active(GTK_COMBO_BOX(letter), key >= 'A' && key <= 'Z' ? key - 'A' : 'K' - 'A');
             auto* title = gtk_label_new_with_mnemonic("_Shortcut");
+            gtk_label_set_xalign(GTK_LABEL(title), 0);
             gtk_label_set_mnemonic_widget(GTK_LABEL(title), modifier);
             atk_object_set_name(gtk_widget_get_accessible(letter), "Shortcut letter");
             gtk_box_pack_start(GTK_BOX(row), title, TRUE, TRUE, 0);
             gtk_container_add(GTK_CONTAINER(row), modifier);
             gtk_container_add(GTK_CONTAINER(row), letter);
             gtk_container_add(GTK_CONTAINER(options), row);
-            clipOnly = gtk_check_button_new_with_mnemonic("_Clipboard only");
-            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(clipOnly), !canSimulate || g_key_file_get_boolean(config, "X11", "clipboard", nullptr));
-            gtk_widget_set_sensitive(clipOnly, canSimulate);
-            gtk_container_add(GTK_CONTAINER(options), clipOnly);
-            if (!canSimulate) gtk_container_add(GTK_CONTAINER(options), label("Selection replacement needs XTEST and XFixes."));
+            auto* actionRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+            action = gtk_combo_box_text_new();
+            auto* actionTitle = gtk_label_new_with_mnemonic("_Action");
+            gtk_label_set_xalign(GTK_LABEL(actionTitle), 0);
+            gtk_label_set_mnemonic_widget(GTK_LABEL(actionTitle), action);
+            int mode = int(Mode::Word);
+            if (!canSimulate) mode = int(Mode::Clipboard);
+            else if (g_key_file_has_key(config, "X11", "mode", nullptr))
+                mode = g_key_file_get_integer(config, "X11", "mode", nullptr);
+            else if (g_key_file_get_boolean(config, "X11", "clipboard", nullptr))
+                mode = int(Mode::Clipboard);
+            int index = 0;
+            for (std::size_t i = 0; i < std::size(actions); ++i) {
+                gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(action), actions[i].title);
+                if (int(actions[i].mode) == mode) index = int(i);
+            }
+            gtk_combo_box_set_active(GTK_COMBO_BOX(action), index);
+            gtk_widget_set_sensitive(action, canSimulate);
+            gtk_box_pack_start(GTK_BOX(actionRow), actionTitle, TRUE, TRUE, 0);
+            gtk_container_add(GTK_CONTAINER(actionRow), action);
+            gtk_container_add(GTK_CONTAINER(options), actionRow);
+            if (!canSimulate) gtk_container_add(GTK_CONTAINER(options), label("Automatic replacement needs XTEST and XFixes."));
             g_signal_connect(modifier, "changed", G_CALLBACK(changed), this);
             g_signal_connect(letter, "changed", G_CALLBACK(changed), this);
-            g_signal_connect(clipOnly, "toggled", G_CALLBACK(changed), this);
+            g_signal_connect(action, "changed", G_CALLBACK(changed), this);
         } else {
             auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
             overrideList = gtk_entry_new();
