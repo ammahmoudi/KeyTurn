@@ -10,7 +10,7 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Linux desktop libraries
         if: runner.os == 'Linux'
         run: |
@@ -35,7 +35,7 @@ jobs:
       - name: Package Linux files
         if: runner.os == 'Linux'
         run: tar -czf KeyTurn-Linux.tar.gz -C package bin share
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: KeyTurn-${{ runner.os }}
           path: |
