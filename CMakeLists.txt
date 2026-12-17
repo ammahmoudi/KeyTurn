@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(KeyTurn VERSION 0.3.0 HOMEPAGE_URL "https://github.com/ammahmoudi/KeyTurn" LANGUAGES CXX)
+project(KeyTurn VERSION 0.4.0 HOMEPAGE_URL "https://github.com/ammahmoudi/KeyTurn" LANGUAGES CXX)
 set(KEYTURN_AUTHOR "Amirhossein Mahmoudi")
 set(KEYTURN_BUILD_NUMBER "1" CACHE STRING "Build number shown in settings and package metadata")
 if(NOT KEYTURN_BUILD_NUMBER MATCHES "^[1-9][0-9]*$" OR KEYTURN_BUILD_NUMBER GREATER 65535)

@@ -39,7 +39,7 @@ A selection takes priority in both cursor modes. “Recent” describes position
 
 | Desktop | Settings and startup | Requirements |
 | --- | --- | --- |
-| Windows 10/11 | Click the tray icon. Save or close to hide. Right-click to quit. Optional start at sign-in. | Standard Edit fields support direct replacement. Other apps need Ctrl+C and Ctrl+V. Cursor modes also need an accessible text range. |
+| Windows 10/11 | Hover over the tray icon to see the active shortcut. Click to edit, then **Save** to apply or **Cancel** to discard. **Manage keyboards** opens Windows language settings. Right-click the tray icon to quit. Optional start at sign-in. | Standard Edit fields support direct replacement. Other apps need Ctrl+C and Ctrl+V. Cursor modes also need an accessible text range. |
 | macOS 12+ | Open the keyboard menu-bar icon. Add KeyTurn to Login Items for startup. | Allow Accessibility for automatic replacement. Clipboard only doesn't need it. The packaged app is ad-hoc signed, not notarized. |
 | Linux X11 | Close to hide, relaunch to reopen, or use `keyturn --background` at login. | Configure at least two XKB groups together. Automatic replacement uses XTest, Ctrl+Insert and Ctrl+V. Cursor modes require AT-SPI support in the desktop and editor. |
 | Linux Wayland | Assign `keyturn --convert` to a custom desktop shortcut. | Clipboard only. Copy text, trigger the shortcut, focus KeyTurn if asked, then paste manually. Switch the keyboard yourself. If detection misses layouts, enter XKB IDs such as `us,ir`. |
@@ -52,16 +52,16 @@ A selection takes priority in both cursor modes. “Recent” describes position
 
 ## Performance
 
-Measured on **KeyTurn v0.3.0, build 6**, Windows 11 Pro x64 (26100), AMD Ryzen 7 7435HS, MSVC 19.42 Release. These are observations from one machine, not limits or cross-platform estimates.
+Measured on **KeyTurn v0.4.0, build 7**, Windows 11 Pro x64 (26100), AMD Ryzen 7 7435HS, MSVC 19.42 Release. These are observations from one machine, not limits or cross-platform estimates.
 
 | Measurement | Result |
 | --- | ---: |
-| Standalone Windows executable | 297.5 KiB |
-| Idle private memory | 2.11 MiB |
-| Idle working set, including shared pages | 15.71 MiB |
-| Process CPU time over 1.04 seconds idle | 0 ms recorded |
-| Native text correction, median | 26.4 ms |
-| Native text correction, 95th percentile | 33.7 ms |
+| Standalone Windows executable | 304.5 KiB |
+| Idle private memory | 2.26 MiB |
+| Idle working set, including shared pages | 15.60 MiB |
+| Process CPU time over 1.05 seconds idle | 0 ms recorded |
+| Native text correction, median | 25.6 ms |
+| Native text correction, 95th percentile | 31.2 ms |
 
 **Idle:** launched with `--background`, settings hidden, before the first correction. Private bytes measure committed memory specific to the process; the working set includes resident shared libraries. A zero CPU delta means no increase was recorded during this short sample, not that the app never uses CPU.
 

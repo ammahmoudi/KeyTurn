@@ -1,15 +1,14 @@
 #include "windows_input.hpp"
-#include "resource.h"
+#include "windows_style.hpp"
 #include "build_info.h"
 
-#include <commctrl.h>
 #include <shellapi.h>
-#include <windowsx.h>
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
 constexpr UINT trayEvent = WM_APP + 1;
+constexpr UINT refreshFonts = WM_APP + 2;
 const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 const UINT reopen = RegisterWindowMessageW(L"KeyTurn.ShowSettings.1");
 constexpr auto settingsKey = L"Software\\KeyTurn";
@@ -25,10 +24,10 @@ struct Action {
     const wchar_t* hint;
 };
 constexpr Action actions[] = {
-    {Mode::Word, L"Last word", L"Fix the word before the cursor. If you select text, only the selection changes."},
-    {Mode::Phrase, L"Recent phrase", L"Fix up to 8 words before the cursor, stopping at a sentence or script change. A selection takes priority."},
-    {Mode::Selection, L"Selection only", L"Select text in an editor, then press and release the shortcut to fix it."},
-    {Mode::Clipboard, L"Clipboard only", L"Copy text, press the shortcut, then paste it yourself. This replaces the text on your clipboard."}
+    {Mode::Word, L"Last word", L"Fix the word before the cursor, or select the exact text to change."},
+    {Mode::Phrase, L"Recent phrase", L"Fix up to 8 words before the cursor. Stop at a new sentence or script. Selected text takes priority."},
+    {Mode::Selection, L"Selection only", L"Select text first, then press the shortcut. Nothing changes without a selection."},
+    {Mode::Clipboard, L"Clipboard only", L"Copy text, press the shortcut, then paste. This replaces the text on your clipboard."}
 };
 
 struct Settings {
@@ -41,7 +40,8 @@ struct Settings {
 Settings current;
 int binding = 0;
 NOTIFYICONDATAW tray{};
-HFONT titleFont, labelFont;
+keyturn::SettingsStyle style;
+bool startup, statusError, needsLayout;
 HWND target, focus;
 ULONGLONG deadline;
 
@@ -60,6 +60,14 @@ bool setStartup(bool enabled) {
                             static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
 }
 
+void updateTip() {
+    wchar_t key[4]{};
+    if (current.key < 26) key[0] = static_cast<wchar_t>(current.vk());
+    else swprintf_s(key, L"F%d", current.key - 25);
+    if (binding) swprintf_s(tray.szTip, L"KeyTurn — %s + %s", labels[current.modifier], key);
+    else wcscpy_s(tray.szTip, L"KeyTurn — Choose a shortcut");
+}
+
 void addTray(HWND hwnd) {
     tray.cbSize = sizeof(tray);
     tray.hWnd = hwnd;
@@ -67,7 +75,7 @@ void addTray(HWND hwnd) {
     tray.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     tray.uCallbackMessage = trayEvent;
     tray.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_KEYTURN));
-    wcscpy_s(tray.szTip, L"KeyTurn — Settings");
+    updateTip();
     Shell_NotifyIconW(NIM_ADD, &tray);
 }
 
@@ -79,22 +87,67 @@ void notify(const wchar_t* message) {
     Shell_NotifyIconW(NIM_MODIFY, &tray);
 }
 
+Settings selection(HWND hwnd) {
+    Settings choice;
+    choice.modifier = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODIFIERS));
+    choice.key = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_KEY));
+    choice.mode = actions[ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE))].mode;
+    choice.switchLayout = IsDlgButtonChecked(hwnd, IDC_SWITCH_LAYOUT) == BST_CHECKED;
+    return choice;
+}
+
+bool shortcutChanged(const Settings& choice) {
+    return current.modifier != choice.modifier || current.key != choice.key;
+}
+
+void status(HWND hwnd, const wchar_t* text, bool error = false) {
+    statusError = error;
+    SetDlgItemTextW(hwnd, IDC_STATUS, text);
+    if (error) NotifyWinEvent(EVENT_SYSTEM_ALERT, GetDlgItem(hwnd, IDC_STATUS), OBJID_CLIENT, CHILDID_SELF);
+}
+
+void feedback(HWND hwnd) {
+    const auto choice = selection(hwnd);
+    if (!binding && !shortcutChanged(choice))
+        status(hwnd, L"Shortcut in use. Choose another.", true);
+    else if (needsLayout)
+        status(hwnd, L"Add a second keyboard in Windows.", true);
+    else if (shortcutChanged(choice) || current.mode != choice.mode || current.switchLayout != choice.switchLayout ||
+             startup != (IsDlgButtonChecked(hwnd, IDC_STARTUP) == BST_CHECKED))
+        status(hwnd, L"Unsaved changes");
+    else
+        status(hwnd, L"Runs in the system tray.");
+}
+
+void refreshLayouts(HWND hwnd, bool opening) {
+    SetDlgItemTextW(hwnd, IDC_LAYOUTS, keyturn::layoutNames().c_str());
+    const bool missing = GetKeyboardLayoutList(0, nullptr) < 2;
+    if (opening || needsLayout != missing) {
+        needsLayout = missing;
+        feedback(hwnd);
+    }
+}
+
 void updateHint(HWND hwnd) {
     const auto index = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE));
     SetDlgItemTextW(hwnd, IDC_HINT, actions[index].hint);
 }
 
 void showSettings(HWND hwnd) {
+    if (IsWindowVisible(hwnd)) {
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        return;
+    }
     ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_MODIFIERS), current.modifier);
     ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_KEY), current.key);
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(actions)); ++i)
         if (actions[i].mode == current.mode) ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_MODE), i);
     CheckDlgButton(hwnd, IDC_SWITCH_LAYOUT, current.switchLayout ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(hwnd, IDC_STARTUP, startEnabled() ? BST_CHECKED : BST_UNCHECKED);
+    startup = startEnabled();
+    CheckDlgButton(hwnd, IDC_STARTUP, startup ? BST_CHECKED : BST_UNCHECKED);
     updateHint(hwnd);
-    SetDlgItemTextW(hwnd, IDC_LAYOUTS, keyturn::layoutNames().c_str());
-    SetDlgItemTextW(hwnd, IDC_STATUS, !binding ? L"Shortcut in use. Choose another." :
-        GetKeyboardLayoutList(0, nullptr) < 2 ? L"Add another keyboard in Windows." : L"Runs in the system tray.");
+    refreshLayouts(hwnd, true);
     ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
 }
@@ -104,21 +157,18 @@ bool bind(HWND hwnd, const Settings& choice, int id) {
 }
 
 void save(HWND hwnd) {
-    Settings choice;
-    choice.modifier = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODIFIERS));
-    choice.key = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_KEY));
-    choice.mode = actions[ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE))].mode;
-    choice.switchLayout = IsDlgButtonChecked(hwnd, IDC_SWITCH_LAYOUT) == BST_CHECKED;
-    const bool changed = !binding || current.modifier != choice.modifier || current.key != choice.key;
+    const Settings choice = selection(hwnd);
+    const bool changed = !binding || shortcutChanged(choice);
     const int next = binding == 1 ? 2 : 1;
     if (changed && !bind(hwnd, choice, next)) {
-        SetDlgItemTextW(hwnd, IDC_STATUS, L"Shortcut in use. Choose another.");
+        status(hwnd, L"Shortcut in use. Choose another.", true);
+        SendMessageW(hwnd, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(GetDlgItem(hwnd, IDC_MODIFIERS)), TRUE);
         return;
     }
     if (!setStartup(IsDlgButtonChecked(hwnd, IDC_STARTUP) == BST_CHECKED) ||
         RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, L"Settings", REG_BINARY, &choice, sizeof(choice))) {
         if (changed) UnregisterHotKey(hwnd, next);
-        SetDlgItemTextW(hwnd, IDC_STATUS, L"Could not save your settings.");
+        status(hwnd, L"Could not save your settings.", true);
         return;
     }
     if (changed) {
@@ -126,20 +176,17 @@ void save(HWND hwnd) {
         binding = next;
     }
     current = choice;
+    if (changed) {
+        updateTip();
+        tray.uFlags = NIF_TIP;
+        Shell_NotifyIconW(NIM_MODIFY, &tray);
+    }
     ShowWindow(hwnd, SW_HIDE);
 }
 
 void initialize(HWND hwnd) {
-    addTray(hwnd);
-    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(tray.hIcon));
-    LOGFONTW font{};
-    GetObjectW(reinterpret_cast<HFONT>(SendMessageW(hwnd, WM_GETFONT, 0, 0)), sizeof(font), &font);
-    font.lfWeight = FW_SEMIBOLD;
-    labelFont = CreateFontIndirectW(&font);
-    font.lfHeight = MulDiv(font.lfHeight, 16, 10);
-    titleFont = CreateFontIndirectW(&font);
-    SetWindowFont(GetDlgItem(hwnd, IDC_HEADING), titleFont, FALSE);
-    SetWindowFont(GetDlgItem(hwnd, IDC_LAYOUT_LABEL), labelFont, FALSE);
+    style.refresh(hwnd);
+    style.fonts(hwnd);
     SetDlgItemTextW(hwnd, IDC_CREDITS,
         L"Created by " KEYTURN_AUTHOR L"   ·   <a href=\"" KEYTURN_WEBSITE L"\">mamood.ir</a>"
         L"   ·   <a href=\"" KEYTURN_REPOSITORY L"\">GitHub</a>");
@@ -160,6 +207,8 @@ void initialize(HWND hwnd) {
     else if (size == offsetof(Settings, switchLayout))
         current.switchLayout = 1; // Older settings always switched layouts.
     if (bind(hwnd, current, 1)) binding = 1;
+    addTray(hwnd);
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(tray.hIcon));
 }
 
 INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
@@ -170,19 +219,47 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         initialize(hwnd);
         if (!l || !binding) showSettings(hwnd);
         return TRUE;
+    case WM_SETTINGCHANGE:
+        style.refresh(hwnd);
+        return FALSE;
+    case WM_DPICHANGED:
+        // Let the dialog manager rescale the controls and base font first.
+        PostMessageW(hwnd, refreshFonts, 0, 0);
+        return FALSE;
+    case refreshFonts:
+        style.fonts(hwnd);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return TRUE;
+    case WM_ACTIVATE:
+        if (LOWORD(w) != WA_INACTIVE && IsWindowVisible(hwnd) && !IsIconic(hwnd))
+            refreshLayouts(hwnd, false);
+        return FALSE;
+    case WM_ERASEBKGND:
+    case WM_CTLCOLORSTATIC:
+        return style.paint(hwnd, msg, w, l, statusError);
     case WM_NOTIFY: {
         const auto* header = reinterpret_cast<const NMHDR*>(l);
-        if (header->idFrom != IDC_CREDITS || (header->code != NM_CLICK && header->code != NM_RETURN))
-            return FALSE;
+        if (header->code == NM_CUSTOMDRAW) return style.paint(hwnd, msg, w, l, statusError);
+        if ((header->idFrom != IDC_CREDITS && header->idFrom != IDC_MANAGE) ||
+            (header->code != NM_CLICK && header->code != NM_RETURN)) return FALSE;
         const auto& item = reinterpret_cast<const NMLINK*>(l)->item;
-        const auto* url = item.iLink == 0 ? L"" KEYTURN_WEBSITE : L"" KEYTURN_REPOSITORY;
+        const auto* url = header->idFrom == IDC_MANAGE ? L"ms-settings:regionlanguage" :
+            item.iLink == 0 ? L"" KEYTURN_WEBSITE : L"" KEYTURN_REPOSITORY;
         if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
-            notify(L"Could not open your browser.");
+            status(hwnd, L"Could not open the link.", true);
         return TRUE;
     }
     case WM_COMMAND:
         switch (LOWORD(w)) {
-        case IDC_MODE: if (HIWORD(w) == CBN_SELCHANGE) updateHint(hwnd); break;
+        case IDC_MODIFIERS: case IDC_KEY: case IDC_MODE:
+            if (HIWORD(w) == CBN_SELCHANGE) {
+                if (LOWORD(w) == IDC_MODE) updateHint(hwnd);
+                feedback(hwnd);
+            }
+            break;
+        case IDC_SWITCH_LAYOUT: case IDC_STARTUP:
+            if (HIWORD(w) == BN_CLICKED) feedback(hwnd);
+            break;
         case IDOK: save(hwnd); break;
         case IDCANCEL: ShowWindow(hwnd, SW_HIDE); break;
         case ID_SETTINGS: showSettings(hwnd); break;
@@ -232,8 +309,6 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_DESTROY:
         if (binding) UnregisterHotKey(hwnd, binding);
         Shell_NotifyIconW(NIM_DELETE, &tray);
-        DeleteObject(titleFont);
-        DeleteObject(labelFont);
         PostQuitMessage(0);
         return TRUE;
     }
