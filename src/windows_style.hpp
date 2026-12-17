@@ -1,8 +1,10 @@
 #pragma once
 
 #include "resource.h"
+#include "github_mark.h"
 #include <windows.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <initializer_list>
@@ -16,6 +18,7 @@ class SettingsStyle {
     static constexpr COLORREF ink = RGB(24, 34, 51), secondary = RGB(76, 91, 111);
     static constexpr COLORREF accent = RGB(18, 88, 186), edge = RGB(216, 224, 234);
     HFONT title{}, strong{}, icons{};
+    HICON github{};
     bool highContrast{};
 
     static RECT units(HWND window, RECT r) {
@@ -67,34 +70,7 @@ class SettingsStyle {
         RestoreDC(dc, saved);
     }
 
-    static void picker(const DRAWITEMSTRUCT& item) {
-        const HDC dc = item.hDC;
-        const int saved = SaveDC(dc);
-        const bool field = (item.itemState & ODS_COMBOBOXEDIT) != 0;
-        const bool selected = !field && (item.itemState & ODS_SELECTED);
-        const bool focused = (item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS;
-        FillRect(dc, &item.rcItem, GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW));
-        if (item.itemID != static_cast<UINT>(-1)) {
-            wchar_t value[64]{};
-            const auto length = ComboBox_GetLBTextLen(item.hwndItem, item.itemID);
-            if (length > 0 && length < static_cast<int>(ARRAYSIZE(value)))
-                ComboBox_GetLBText(item.hwndItem, item.itemID, value);
-            SelectObject(dc, GetWindowFont(item.hwndItem));
-            SetTextColor(dc, GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
-            SetBkMode(dc, TRANSPARENT);
-            RECT text = item.rcItem;
-            text.left += MulDiv(field ? 8 : 10, GetDpiForWindow(item.hwndItem), 96);
-            DrawTextW(dc, value, -1, &text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-        }
-        if (focused) {
-            if (field) FrameRect(dc, &item.rcItem, GetSysColorBrush(COLOR_HIGHLIGHT));
-            else DrawFocusRect(dc, &item.rcItem);
-        }
-        RestoreDC(dc, saved);
-    }
-
-    // The track and thumb share a centerline. Round caps avoid seams at fractional DPI.
-    static void toggle(HDC dc, RECT track, bool on, bool hot, COLORREF blue) {
+    static void ensureGraphics() {
         struct DrawingSession {
             ULONG_PTR token{};
             DrawingSession() {
@@ -104,6 +80,126 @@ class SettingsStyle {
             ~DrawingSession() { if (token) Gdiplus::GdiplusShutdown(token); }
         };
         static DrawingSession session;
+    }
+
+    // Only the closed field is custom painted. The OS still owns the popup,
+    // keyboard navigation, type-ahead, accessibility and scroll handling.
+    static void field(HWND control, HDC dc) {
+        const int dpi = GetDpiForWindow(control);
+        const auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
+        const bool active = GetFocus() == control || ComboBox_GetDroppedState(control);
+        RECT r;
+        GetClientRect(control, &r);
+        const int saved = SaveDC(dc);
+        FillRect(dc, &r, brush(dc, card));
+        ensureGraphics();
+        {
+            Gdiplus::Graphics g(dc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            const float unit = dpi / 96.0f;
+            const float weight = active ? 2 * unit : unit;
+            const float a = (weight - 1) / 2, b = r.right - 1 - a, c = r.bottom - 1 - a;
+            const float d = 10 * unit;
+            Gdiplus::GraphicsPath path;
+            path.AddArc(a, a, d, d, 180, 90);
+            path.AddArc(b - d, a, d, d, 270, 90);
+            path.AddArc(b - d, c - d, d, d, 0, 90);
+            path.AddArc(a, c - d, d, d, 90, 90);
+            path.CloseFigure();
+            Gdiplus::Color color;
+            color.SetFromCOLORREF(active ? accent : RGB(173, 187, 206));
+            Gdiplus::Pen outline(color, weight);
+            g.DrawPath(&outline, &path);
+            color.SetFromCOLORREF(secondary);
+            Gdiplus::Pen arrow(color, 1.4f * unit);
+            arrow.SetLineJoin(Gdiplus::LineJoinRound);
+            const float x = r.right - 16 * unit, y = r.bottom * 0.5f;
+            const Gdiplus::PointF points[] = {{x - 4 * unit, y - 2 * unit}, {x, y + 2 * unit},
+                                             {x + 4 * unit, y - 2 * unit}};
+            g.DrawLines(&arrow, points, 3);
+        }
+        wchar_t value[64];
+        GetWindowTextW(control, value, ARRAYSIZE(value));
+        SelectObject(dc, GetWindowFont(control));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, ink);
+        r.left += scale(11);
+        r.right -= scale(28);
+        DrawTextW(dc, value, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        RestoreDC(dc, saved);
+    }
+
+    static LRESULT CALLBACK pickerProc(HWND control, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data) {
+        if (msg == WM_NCDESTROY) RemoveWindowSubclass(control, pickerProc, id);
+        if (!reinterpret_cast<const SettingsStyle*>(data)->highContrast) {
+            switch (msg) {
+            case WM_ERASEBKGND: return TRUE;
+            case WM_PRINTCLIENT:
+                field(control, reinterpret_cast<HDC>(w));
+                return 0;
+            case WM_PAINT: {
+                PAINTSTRUCT paint;
+                const HDC dc = BeginPaint(control, &paint);
+                field(control, dc);
+                EndPaint(control, &paint);
+                return 0;
+            }
+            case WM_SETFOCUS: case WM_KILLFOCUS: case CB_SETCURSEL:
+                InvalidateRect(control, nullptr, FALSE);
+                break;
+            }
+        }
+        return DefSubclassProc(control, msg, w, l);
+    }
+
+    void picker(const DRAWITEMSTRUCT& item) const {
+        const bool closed = (item.itemState & ODS_COMBOBOXEDIT) != 0;
+        if (closed && !highContrast) {
+            InvalidateRect(item.hwndItem, nullptr, FALSE);
+            return;
+        }
+        const HDC dc = item.hDC;
+        const int saved = SaveDC(dc);
+        const bool selected = (item.itemState & ODS_SELECTED) != 0;
+        const auto scale = [dpi = GetDpiForWindow(item.hwndItem)](int value) { return MulDiv(value, dpi, 96); };
+        const bool detailed = !closed && item.CtlID == IDC_MODE;
+        const auto fill = highContrast ? GetSysColor(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW) :
+            selected ? RGB(227, 239, 255) : card;
+        FillRect(dc, &item.rcItem, brush(dc, fill));
+        if (item.itemID != static_cast<UINT>(-1)) {
+            wchar_t value[64]{};
+            const auto length = ComboBox_GetLBTextLen(item.hwndItem, item.itemID);
+            if (length > 0 && length < static_cast<int>(ARRAYSIZE(value)))
+                ComboBox_GetLBText(item.hwndItem, item.itemID, value);
+            SetBkMode(dc, TRANSPARENT);
+            const auto textColor = highContrast ? GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT) : ink;
+            SetTextColor(dc, textColor);
+            SelectObject(dc, detailed ? strong : GetWindowFont(item.hwndItem));
+            RECT text = item.rcItem;
+            text.left += scale(12);
+            text.right -= scale(5);
+            if (selected && !highContrast) {
+                RECT marker{scale(3), text.top + scale(7), scale(6), text.bottom - scale(7)};
+                FillRect(dc, &marker, brush(dc, accent));
+            }
+            const UINT flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+            if (detailed) text.bottom = (text.top + text.bottom) / 2 + scale(3);
+            DrawTextW(dc, value, -1, &text, flags);
+            if (detailed) {
+                text.top = text.bottom - scale(6);
+                text.bottom = item.rcItem.bottom;
+                SelectObject(dc, GetWindowFont(item.hwndItem));
+                SetTextColor(dc, highContrast ? textColor : secondary);
+                DrawTextW(dc, reinterpret_cast<const wchar_t*>(item.itemData), -1, &text, flags);
+            }
+        }
+        if (highContrast && (item.itemState & ODS_FOCUS)) DrawFocusRect(dc, &item.rcItem);
+        RestoreDC(dc, saved);
+    }
+
+    // The track and thumb share a centerline. Round caps avoid seams at fractional DPI.
+    static void toggle(HDC dc, RECT track, bool on, bool hot, COLORREF blue) {
+        ensureGraphics();
         Gdiplus::Graphics graphics(dc);
         graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
@@ -137,6 +233,16 @@ class SettingsStyle {
         const bool focus = (draw.uItemState & CDIS_FOCUS) != 0 &&
             !(SendMessageW(control, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
         const auto scale = [dpi = GetDpiForWindow(control)](int value) { return MulDiv(value, dpi, 96); };
+        if (draw.hdr.idFrom == IDC_GITHUB) {
+            FillRect(dc, &draw.rc, brush(dc, canvas));
+            if (hot || down) rounded(dc, draw.rc, scale(10), down ? edge : RGB(228, 235, 246), edge);
+            const int size = scale(20);
+            DrawIconEx(dc, (draw.rc.right - size) / 2, (draw.rc.bottom - size) / 2,
+                       github, size, size, 0, nullptr, DI_NORMAL);
+            if (focus) DrawFocusRect(dc, &draw.rc);
+            RestoreDC(dc, saved);
+            return;
+        }
         wchar_t text[96];
         GetWindowTextW(control, text, ARRAYSIZE(text));
         RECT r = draw.rc;
@@ -197,15 +303,28 @@ public:
         spec.lfWeight = FW_NORMAL;
         spec.lfHeight = MulDiv(size, 14, 10);
         icons = CreateFontIndirectW(&spec);
+        if (github) DestroyIcon(github);
+        const int sizePx = MulDiv(20, GetDpiForWindow(window), 96);
+        github = CreateIconFromResourceEx(const_cast<BYTE*>(githubMark), sizeof(githubMark), TRUE,
+                                          0x00030000, sizePx, sizePx, LR_DEFAULTCOLOR);
         const int height = units(window, {0, 0, 0, 12}).bottom;
         const int rowHeight = units(window, {0, 0, 0, 15}).bottom;
-        for (int id : {IDC_MODIFIERS, IDC_KEY, IDC_MODE}) {
-            SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), height);
-            SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, 0, rowHeight);
+        const int detailHeight = units(window, {0, 0, 0, 25}).bottom;
+        for (int id : {IDC_MODIFIERS, IDC_KEY, IDC_MODE, IDC_WORD_LIMIT}) {
+            const HWND control = GetDlgItem(window, id);
+            SetWindowSubclass(control, pickerProc, 1, reinterpret_cast<DWORD_PTR>(this));
+            SendMessageW(control, CB_SETITEMHEIGHT, 0, id == IDC_MODE ? detailHeight : rowHeight);
+            SendMessageW(control, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), height);
+            COMBOBOXINFO info{sizeof(info)};
+            if (GetComboBoxInfo(control, &info)) {
+                const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUNDSMALL;
+                DwmSetWindowAttribute(info.hwndList, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+            }
         }
     }
 
     ~SettingsStyle() {
+        if (github) DestroyIcon(github);
         if (title) DeleteObject(title);
         if (strong) DeleteObject(strong);
         if (icons) DeleteObject(icons);
@@ -236,7 +355,8 @@ public:
         if (msg == WM_NOTIFY) {
             const auto* header = reinterpret_cast<const NMHDR*>(l);
             if (header->code == NM_CUSTOMDRAW && (header->idFrom == IDC_SWITCH_LAYOUT ||
-                header->idFrom == IDC_STARTUP || header->idFrom == IDOK || header->idFrom == IDCANCEL)) {
+                header->idFrom == IDC_STARTUP || header->idFrom == IDC_GITHUB ||
+                header->idFrom == IDOK || header->idFrom == IDCANCEL)) {
                 const auto& draw = *reinterpret_cast<const NMCUSTOMDRAW*>(l);
                 if (draw.dwDrawStage != CDDS_PREPAINT) return FALSE;
                 button(draw);

@@ -168,7 +168,7 @@ bool message(HWND handle, UINT msg, WPARAM w, LPARAM l, DWORD_PTR* result = null
 // Standard Windows edit controls expose an exact selection and undoable replacement.
 // Keep explicit selections selected for cycling. For a caret fix, resume typing.
 const wchar_t* editSelection(HWND window, HWND focus, const std::vector<Layout>& maps,
-                             size_t active, size_t& target, Mode mode) {
+                             size_t active, size_t& target, Mode mode, int phraseWords) {
     DWORD first = 0, last = 0;
     DWORD_PTR count = 0;
     if (GetWindowLongPtrW(focus, GWL_STYLE) & (ES_PASSWORD | ES_READONLY)) return noText;
@@ -182,7 +182,7 @@ const wchar_t* editSelection(HWND window, HWND focus, const std::vector<Layout>&
     const bool caret = first == last;
     const auto from = caret ? last - std::min<size_t>(last, contextLimit) : first;
     const std::u16string context(buffer.data() + from, buffer.data() + last);
-    const auto start = caret ? recentStart(context, mode) : 0;
+    const auto start = caret ? recentStart(context, mode, phraseWords) : 0;
     if (start == std::u16string_view::npos) return L"No recent word here. Select text to correct it.";
     const auto text = std::u16string_view(context).substr(start);
     const auto result = convert(text, maps, active);
@@ -197,12 +197,12 @@ const wchar_t* editSelection(HWND window, HWND focus, const std::vector<Layout>&
     return nullptr;
 }
 
-const wchar_t* viaClipboard(HWND owner, HWND window, HWND focus, Mode mode,
+const wchar_t* viaClipboard(HWND owner, HWND window, HWND focus, Mode mode, int phraseWords,
                             const std::vector<Layout>& maps, size_t active, size_t& target) {
     const bool clipboardOnly = mode == Mode::Clipboard;
     CaretRange recent;
-    if (mode == Mode::Word || mode == Mode::Phrase) {
-        if (auto error = recent.select(window, focus, mode)) return error;
+    if (!clipboardOnly && mode != Mode::Selection) {
+        if (auto error = recent.select(window, focus, mode, phraseWords)) return error;
     }
     Snapshot previous;
     DWORD sequence;
@@ -276,7 +276,7 @@ HWND focusedControl(HWND window) {
     return info.hwndFocus;
 }
 
-const wchar_t* correct(HWND owner, HWND window, HWND focus, Mode mode, bool switchLayout) {
+const wchar_t* correct(HWND owner, HWND window, HWND focus, Mode mode, int phraseWords, bool switchLayout) {
     const bool clipboardOnly = mode == Mode::Clipboard;
     if (!window || (!clipboardOnly && (!focus || window == owner))) return noText;
     const auto handles = keyboards();
@@ -296,8 +296,8 @@ const wchar_t* correct(HWND owner, HWND window, HWND focus, Mode mode, bool swit
         !wcscmp(frame, L"CASCADIA_HOSTING_WINDOW_CLASS"))) return L"Use Clipboard only in a terminal.";
     size_t target = active;
     const auto error = !clipboardOnly && !_wcsicmp(control, L"Edit")
-        ? editSelection(window, focus, maps, active, target, mode)
-        : viaClipboard(owner, window, focus, mode, maps, active, target);
+        ? editSelection(window, focus, maps, active, target, mode, phraseWords)
+        : viaClipboard(owner, window, focus, mode, phraseWords, maps, active, target);
     if (!error && switchLayout && sameFocus(window, focus) &&
         !PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(handles[target])))
         return L"Could not switch the keyboard layout.";

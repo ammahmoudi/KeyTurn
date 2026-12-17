@@ -58,7 +58,7 @@ CaretRange::~CaretRange() {
         SUCCEEDED(selected->MoveEndpointByRange(start, selected.Get(), end))) selected->Select();
 }
 
-const wchar_t* CaretRange::select(HWND window, HWND focus, Mode mode) {
+const wchar_t* CaretRange::select(HWND window, HWND focus, Mode mode, int phraseWords) {
     static Automation automation;
     auto* client = automation.client.Get();
     ComPtr<IUIAutomationElement> field;
@@ -90,7 +90,7 @@ const wchar_t* CaretRange::select(HWND window, HWND focus, Mode mode) {
     if (FAILED(caret->Clone(&range)) || !range || FAILED(range->MoveEndpointByUnit(
             start, TextUnit_Character, -static_cast<int>(contextLimit), &units))) return unavailable;
     const auto prefix = readRange(range.Get());
-    const auto offset = recentStart(prefix, mode);
+    const auto offset = recentStart(prefix, mode, phraseWords);
     if (offset == std::u16string_view::npos) return L"No recent word here. Select text to correct it.";
     expected = prefix.substr(offset);
 

@@ -21,13 +21,21 @@ using keyturn::Mode;
 struct Action {
     Mode mode;
     const wchar_t* label;
+    const wchar_t* description;
     const wchar_t* hint;
 };
 constexpr Action actions[] = {
-    {Mode::Word, L"Last word", L"Fix the word before the cursor, or select the exact text to change."},
-    {Mode::Phrase, L"Recent phrase", L"Fix up to 8 words before the cursor. Stop at a new sentence or script. Selected text takes priority."},
-    {Mode::Selection, L"Selection only", L"Select text first, then press the shortcut. Nothing changes without a selection."},
-    {Mode::Clipboard, L"Clipboard only", L"Copy text, press the shortcut, then paste. This replaces the text on your clipboard."}
+    {Mode::Word, L"Last word", L"The word just before the cursor.",
+        L"Fix the word before the cursor, or select the exact text to change."},
+    {Mode::Phrase, L"Recent phrase", L"Choose how many words to fix.", nullptr},
+    {Mode::Sentence, L"Current sentence", L"Since Enter or the last full stop.",
+        L"Fix text since the last line break, period, ! or ? without a word count. A selection takes priority."},
+    {Mode::Line, L"Current line", L"Since Enter, across sentences.",
+        L"Fix this line up to the cursor, including multiple sentences. Stop at a tab or a change of script."},
+    {Mode::Selection, L"Selection only", L"Only the text you highlight.",
+        L"Select text first, then press the shortcut. Nothing changes without a selection."},
+    {Mode::Clipboard, L"Clipboard only", L"Copy first, then paste the result.",
+        L"Copy text, press the shortcut, then paste. This replaces the text on your clipboard."}
 };
 
 struct Settings {
@@ -35,6 +43,7 @@ struct Settings {
     DWORD key = 'K' - 'A';
     Mode mode = Mode::Word;
     DWORD switchLayout = 1;
+    int phraseWords = keyturn::defaultPhraseWords;
     UINT vk() const { return key < 26 ? 'A' + key : VK_F1 + key - 26; }
 };
 Settings current;
@@ -92,6 +101,7 @@ Settings selection(HWND hwnd) {
     choice.modifier = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODIFIERS));
     choice.key = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_KEY));
     choice.mode = actions[ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE))].mode;
+    choice.phraseWords = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_WORD_LIMIT)) + 1;
     choice.switchLayout = IsDlgButtonChecked(hwnd, IDC_SWITCH_LAYOUT) == BST_CHECKED;
     return choice;
 }
@@ -113,6 +123,7 @@ void feedback(HWND hwnd) {
     else if (needsLayout)
         status(hwnd, L"Add a second keyboard in Windows.", true);
     else if (shortcutChanged(choice) || current.mode != choice.mode || current.switchLayout != choice.switchLayout ||
+             current.phraseWords != choice.phraseWords ||
              startup != (IsDlgButtonChecked(hwnd, IDC_STARTUP) == BST_CHECKED))
         status(hwnd, L"Unsaved changes");
     else
@@ -129,8 +140,12 @@ void refreshLayouts(HWND hwnd, bool opening) {
 }
 
 void updateHint(HWND hwnd) {
-    const auto index = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE));
-    SetDlgItemTextW(hwnd, IDC_HINT, actions[index].hint);
+    const auto& action = actions[ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE))];
+    const bool phrase = action.mode == Mode::Phrase;
+    if (!phrase) SetDlgItemTextW(hwnd, IDC_HINT, action.hint);
+    ShowWindow(GetDlgItem(hwnd, IDC_HINT), phrase ? SW_HIDE : SW_SHOWNA);
+    ShowWindow(GetDlgItem(hwnd, IDC_LIMIT_LABEL), phrase ? SW_SHOWNA : SW_HIDE);
+    ShowWindow(GetDlgItem(hwnd, IDC_WORD_LIMIT), phrase ? SW_SHOWNA : SW_HIDE);
 }
 
 void showSettings(HWND hwnd) {
@@ -141,6 +156,7 @@ void showSettings(HWND hwnd) {
     }
     ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_MODIFIERS), current.modifier);
     ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_KEY), current.key);
+    ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_WORD_LIMIT), current.phraseWords - 1);
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(actions)); ++i)
         if (actions[i].mode == current.mode) ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_MODE), i);
     CheckDlgButton(hwnd, IDC_SWITCH_LAYOUT, current.switchLayout ? BST_CHECKED : BST_UNCHECKED);
@@ -188,28 +204,43 @@ void initialize(HWND hwnd) {
     style.refresh(hwnd);
     style.fonts(hwnd);
     SetDlgItemTextW(hwnd, IDC_CREDITS,
-        L"Created by " KEYTURN_AUTHOR L"   ·   <a href=\"" KEYTURN_WEBSITE L"\">mamood.ir</a>"
-        L"   ·   <a href=\"" KEYTURN_REPOSITORY L"\">GitHub</a>");
+        L"Created by <a href=\"" KEYTURN_WEBSITE L"\">" KEYTURN_AUTHOR L"</a>");
     for (auto label : labels) ComboBox_AddString(GetDlgItem(hwnd, IDC_MODIFIERS), label);
     SendDlgItemMessageW(hwnd, IDC_KEY, CB_SETMINVISIBLE, 8, 0);
+    SendDlgItemMessageW(hwnd, IDC_WORD_LIMIT, CB_SETMINVISIBLE, 8, 0);
+    for (int words = 1; words <= keyturn::maxPhraseWords; ++words) {
+        wchar_t value[4];
+        swprintf_s(value, L"%d", words);
+        ComboBox_AddString(GetDlgItem(hwnd, IDC_WORD_LIMIT), value);
+    }
     for (int i = 0; i < 37; ++i) {
         wchar_t label[4]{};
         if (i < 26) label[0] = static_cast<wchar_t>('A' + i);
         else swprintf_s(label, L"F%d", i - 25);
         ComboBox_AddString(GetDlgItem(hwnd, IDC_KEY), label);
     }
-    for (const auto& action : actions) ComboBox_AddString(GetDlgItem(hwnd, IDC_MODE), action.label);
+    const auto picker = GetDlgItem(hwnd, IDC_MODE);
+    for (const auto& action : actions) {
+        const int row = ComboBox_AddString(picker, action.label);
+        ComboBox_SetItemData(picker, row, action.description);
+    }
     DWORD size = sizeof(current);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, L"Settings", RRF_RT_REG_BINARY, nullptr, &current, &size) ||
-        (size != sizeof(current) && size != offsetof(Settings, switchLayout)) ||
+        (size != sizeof(current) && size != offsetof(Settings, phraseWords) && size != offsetof(Settings, switchLayout)) ||
         current.modifier >= ARRAYSIZE(modifiers) || current.key >= 37 ||
         static_cast<unsigned>(current.mode) >= ARRAYSIZE(actions))
         current = Settings{};
-    else if (size == offsetof(Settings, switchLayout))
-        current.switchLayout = 1; // Older settings always switched layouts.
+    if (size == offsetof(Settings, switchLayout)) current.switchLayout = 1;
+    if (size < sizeof(current) || current.phraseWords < 1 || current.phraseWords > keyturn::maxPhraseWords)
+        current.phraseWords = keyturn::defaultPhraseWords;
     if (bind(hwnd, current, 1)) binding = 1;
     addTray(hwnd);
     SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(tray.hIcon));
+}
+
+void openLink(HWND hwnd, const wchar_t* url) {
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        status(hwnd, L"Could not open the link.", true);
 }
 
 INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
@@ -244,16 +275,12 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (header->code == NM_CUSTOMDRAW) return style.paint(hwnd, msg, w, l, statusError);
         if ((header->idFrom != IDC_CREDITS && header->idFrom != IDC_MANAGE) ||
             (header->code != NM_CLICK && header->code != NM_RETURN)) return FALSE;
-        const auto& item = reinterpret_cast<const NMLINK*>(l)->item;
-        const auto* url = header->idFrom == IDC_MANAGE ? L"ms-settings:regionlanguage" :
-            item.iLink == 0 ? L"" KEYTURN_WEBSITE : L"" KEYTURN_REPOSITORY;
-        if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
-            status(hwnd, L"Could not open the link.", true);
+        openLink(hwnd, header->idFrom == IDC_MANAGE ? L"ms-settings:regionlanguage" : L"" KEYTURN_WEBSITE);
         return TRUE;
     }
     case WM_COMMAND:
         switch (LOWORD(w)) {
-        case IDC_MODIFIERS: case IDC_KEY: case IDC_MODE:
+        case IDC_MODIFIERS: case IDC_KEY: case IDC_MODE: case IDC_WORD_LIMIT:
             if (HIWORD(w) == CBN_SELCHANGE) {
                 if (LOWORD(w) == IDC_MODE) updateHint(hwnd);
                 feedback(hwnd);
@@ -262,6 +289,7 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         case IDC_SWITCH_LAYOUT: case IDC_STARTUP:
             if (HIWORD(w) == BN_CLICKED) feedback(hwnd);
             break;
+        case IDC_GITHUB: openLink(hwnd, L"" KEYTURN_REPOSITORY); break;
         case IDOK: save(hwnd); break;
         case IDCANCEL: ShowWindow(hwnd, SW_HIDE); break;
         case ID_SETTINGS: showSettings(hwnd); break;
@@ -302,7 +330,8 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
                  GetAsyncKeyState(current.vk())) & 0x8000) return TRUE;
             KillTimer(hwnd, 1);
             if (focus == keyturn::focusedControl(target)) {
-                if (auto error = keyturn::correct(hwnd, target, focus, current.mode, current.switchLayout != 0))
+                if (auto error = keyturn::correct(hwnd, target, focus, current.mode, current.phraseWords,
+                                                  current.switchLayout != 0))
                     notify(error);
             }
         } else KillTimer(hwnd, 1);

@@ -16,7 +16,7 @@ public:
     std::u16string expected;
     bool pasteSent = false;
 
-    const wchar_t* select(HWND window, HWND focus, Mode mode);
+    const wchar_t* select(HWND window, HWND focus, Mode mode, int phraseWords);
     bool unchanged() const;
     ~CaretRange();
 };

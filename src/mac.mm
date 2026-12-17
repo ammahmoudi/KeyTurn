@@ -5,6 +5,7 @@
 #include "layout.hpp"
 #include "recent.hpp"
 #include "build_info.h"
+#include "github_mark.h"
 
 #include <algorithm>
 #include <iterator>
@@ -143,14 +144,14 @@ NSString *textForRange(id field, CFRange range) {
     return [text isKindOfClass:NSString.class] && text.length == static_cast<NSUInteger>(range.length) ? text : nil;
 }
 
-NSString *recentText(id field, CFIndex caret, keyturn::Mode mode) {
+NSString *recentText(id field, CFIndex caret, keyturn::Mode mode, int phraseWords) {
     if (caret <= 0 || caret == NSNotFound) return nil;
     const CFIndex length = std::min<CFIndex>(caret, keyturn::contextLimit);
     NSString *context = textForRange(field, CFRangeMake(caret - length, length));
     if (!context) return nil;
     char16_t buffer[keyturn::contextLimit];
     [context getCharacters:reinterpret_cast<unichar *>(buffer) range:NSMakeRange(0, context.length)];
-    const auto start = keyturn::recentStart({buffer, context.length}, mode);
+    const auto start = keyturn::recentStart({buffer, context.length}, mode, phraseWords);
     return start == std::u16string_view::npos ? nil : [context substringFromIndex:start];
 }
 
@@ -172,6 +173,19 @@ NSArray<NSPasteboardItem *> *snapshot(NSPasteboard *board) {
 
 void after(int milliseconds, dispatch_block_t action) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, milliseconds * NSEC_PER_MSEC), dispatch_get_main_queue(), action);
+}
+
+void addMode(NSPopUpButton *picker, keyturn::Mode mode, NSString *name, NSString *detail) {
+    [picker addItemWithTitle:name];
+    NSMenuItem *item = picker.lastItem;
+    item.tag = static_cast<NSInteger>(mode);
+    item.representedObject = name;
+    NSMutableAttributedString *title = [[NSMutableAttributedString alloc] initWithString:name
+        attributes:@{NSFontAttributeName: [NSFont menuFontOfSize:0]}];
+    [title appendAttributedString:[[NSAttributedString alloc] initWithString:[@"\n" stringByAppendingString:detail]
+        attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:12]}]];
+    item.attributedTitle = title;
+    item.accessibilityHelp = detail;
 }
 
 NSTextField *paragraph() {
@@ -207,7 +221,8 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSMenuItem *_menuStatus;
     NSString *_message;
     NSWindow *_window;
-    NSPopUpButton *_modifierPicker, *_letterPicker, *_actionPicker;
+    NSPopUpButton *_modifierPicker, *_letterPicker, *_actionPicker, *_wordPicker;
+    NSStackView *_wordLimit;
     NSButton *_permission;
     NSTextField *_instructions, *_layoutNames, *_status;
     EventHotKeyRef _hotKey;
@@ -250,7 +265,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
         [defaults removeObjectForKey:@"clipboardOnly"];
     }
     [defaults registerDefaults:@{@"letter": @10, @"mode": @(static_cast<NSInteger>(keyturn::Mode::Word)),
-                                 @"switchLayout": @YES}];
+                                 @"phraseWords": @(keyturn::defaultPhraseWords), @"switchLayout": @YES}];
     _modifier = [defaults integerForKey:@"modifier"];
     _letter = [defaults integerForKey:@"letter"];
     if (static_cast<size_t>(_modifier) >= std::size(modifiers)) _modifier = 0;
@@ -271,7 +286,6 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 438, 320)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:YES];
     _window.title = @"KeyTurn Settings";
-    _window.subtitle = @KEYTURN_RELEASE;
     _window.releasedWhenClosed = NO;
     _modifierPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     [_modifierPicker addItemsWithTitles:@[@"Control + Option", @"Control + Shift", @"Command + Option",
@@ -294,16 +308,32 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSTextField *action = [NSTextField labelWithString:@"Action"];
     action.font = shortcut.font;
     _actionPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    [_actionPicker addItemsWithTitles:@[@"Last word", @"Recent phrase", @"Selection only", @"Clipboard only"]];
-    constexpr keyturn::Mode modes[] = {keyturn::Mode::Word, keyturn::Mode::Phrase,
-                                       keyturn::Mode::Selection, keyturn::Mode::Clipboard};
-    for (size_t i = 0; i < std::size(modes); ++i)
-        [_actionPicker itemAtIndex:i].tag = static_cast<NSInteger>(modes[i]);
+    addMode(_actionPicker, keyturn::Mode::Word, @"Last word", @"Fix the word before the cursor.");
+    addMode(_actionPicker, keyturn::Mode::Phrase, @"Recent phrase", @"Fix recent words up to your word limit.");
+    addMode(_actionPicker, keyturn::Mode::Sentence, @"Current sentence", @"Fix text back to the last sentence break.");
+    addMode(_actionPicker, keyturn::Mode::Line, @"Current line", @"Fix this line, even across sentences.");
+    addMode(_actionPicker, keyturn::Mode::Selection, @"Selection only", @"Replace only the text you select.");
+    addMode(_actionPicker, keyturn::Mode::Clipboard, @"Clipboard only", @"Correct copied text for you to paste.");
     if (![_actionPicker selectItemWithTag:[NSUserDefaults.standardUserDefaults integerForKey:@"mode"]])
         [_actionPicker selectItemAtIndex:0];
+    // Keep the two-line titles in the menu and show just the name when closed.
+    NSPopUpButtonCell *cell = (NSPopUpButtonCell *)_actionPicker.cell;
+    cell.usesItemFromMenu = NO;
+    cell.menuItem = [[NSMenuItem alloc] initWithTitle:_actionPicker.selectedItem.representedObject
+                                              action:nullptr keyEquivalent:@""];
+    [_actionPicker.widthAnchor constraintEqualToConstant:170].active = YES;
     _actionPicker.accessibilityLabel = action.stringValue;
     _actionPicker.target = self;
     _actionPicker.action = @selector(changeMode:);
+    _wordPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    for (int words = 1; words <= keyturn::maxPhraseWords; ++words)
+        [_wordPicker addItemWithTitle:[NSString stringWithFormat:@"%d", words]];
+    const NSInteger words = [NSUserDefaults.standardUserDefaults integerForKey:@"phraseWords"];
+    [_wordPicker selectItemAtIndex:std::clamp<NSInteger>(words, 1, keyturn::maxPhraseWords) - 1];
+    _wordPicker.accessibilityLabel = @"Maximum words in a recent phrase";
+    _wordPicker.target = self;
+    _wordPicker.action = @selector(changePhraseWords:);
+    _wordLimit = row(@[[NSTextField labelWithString:@"Max words"], _wordPicker]);
     _instructions = paragraph();
     _permission = [NSButton buttonWithTitle:@"Allow Accessibility…" target:self action:@selector(requestAccess:)];
     NSTextField *layouts = [NSTextField labelWithString:@"Keyboard layouts"];
@@ -317,22 +347,33 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSBox *divider = [NSBox new];
     divider.boxType = NSBoxSeparator;
     [divider.widthAnchor constraintEqualToConstant:390].active = YES;
-    NSTextField *credits = paragraph();
+    NSTextField *credits = [NSTextField labelWithString:@""];
     credits.selectable = YES;
     credits.allowsEditingTextAttributes = YES;
     NSMutableAttributedString *byline = [[NSMutableAttributedString alloc]
-        initWithString:@"Created by " KEYTURN_AUTHOR "   ·   mamood.ir   ·   GitHub"
+        initWithString:@"Created by " KEYTURN_AUTHOR
         attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:12],
                      NSForegroundColorAttributeName: NSColor.secondaryLabelColor}];
-    [byline addAttribute:NSLinkAttributeName value:@KEYTURN_WEBSITE range:[byline.string rangeOfString:@"mamood.ir"]];
-    [byline addAttribute:NSLinkAttributeName value:@KEYTURN_REPOSITORY range:[byline.string rangeOfString:@"GitHub"]];
+    [byline addAttribute:NSLinkAttributeName value:@KEYTURN_WEBSITE range:[byline.string rangeOfString:@KEYTURN_AUTHOR]];
     credits.attributedStringValue = byline;
+    NSTextField *release = [NSTextField labelWithString:@KEYTURN_RELEASE];
+    release.font = [NSFont systemFontOfSize:12];
+    release.textColor = NSColor.secondaryLabelColor;
+    NSImage *mark = [[NSImage alloc] initWithData:[NSData dataWithBytes:githubMark length:sizeof(githubMark)]];
+    mark.size = NSMakeSize(18, 18);
+    [mark setTemplate:YES];
+    NSButton *repo = [NSButton buttonWithImage:mark target:self action:@selector(openRepository:)];
+    repo.bordered = NO;
+    repo.toolTip = repo.accessibilityLabel = @"KeyTurn on GitHub";
+    NSStackView *header = row(@[credits, [NSView new], release, repo]);
+    [header.widthAnchor constraintEqualToConstant:390].active = YES;
     _status = paragraph();
     NSButton *done = [NSButton buttonWithTitle:@"Done" target:_window action:@selector(performClose:)];
     done.keyEquivalent = @"\r";
     NSStackView *stack = [NSStackView stackViewWithViews:@[
-        row(@[shortcut, _modifierPicker, _letterPicker]), hint, row(@[action, _actionPicker]), _instructions, _permission,
-        row(@[layouts, keyboard]), _layoutNames, switchLayout, divider, credits, _status, done]];
+        header, row(@[shortcut, _modifierPicker, _letterPicker]), hint, row(@[action, _actionPicker, _wordLimit]),
+        _instructions, _permission,
+        row(@[layouts, keyboard]), _layoutNames, switchLayout, divider, _status, done]];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
     stack.alignment = NSLayoutAttributeLeading;
     stack.spacing = 10;
@@ -368,6 +409,10 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     [self refreshSettings];
 }
 
+- (void)openRepository:(id)sender {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@KEYTURN_REPOSITORY]];
+}
+
 - (void)openKeyboard:(id)sender {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.keyboard"]];
 }
@@ -379,6 +424,14 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
 
 - (void)changeMode:(id)sender {
     [NSUserDefaults.standardUserDefaults setInteger:_actionPicker.selectedItem.tag forKey:@"mode"];
+    NSPopUpButtonCell *cell = (NSPopUpButtonCell *)_actionPicker.cell;
+    cell.menuItem.title = _actionPicker.selectedItem.representedObject;
+    _actionPicker.needsDisplay = YES;
+    [self setStatus:nil];
+}
+
+- (void)changePhraseWords:(NSPopUpButton *)sender {
+    [NSUserDefaults.standardUserDefaults setInteger:sender.indexOfSelectedItem + 1 forKey:@"phraseWords"];
     [self setStatus:nil];
 }
 
@@ -411,6 +464,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
 
 - (void)refreshSettings {
     const auto mode = static_cast<keyturn::Mode>(_actionPicker.selectedItem.tag);
+    _wordLimit.hidden = mode != keyturn::Mode::Phrase;
     _permission.hidden = mode == keyturn::Mode::Clipboard || AXIsProcessTrusted();
     NSString *shortcut = [NSString stringWithFormat:@"%@ + %@", _modifierPicker.titleOfSelectedItem,
                                                      _letterPicker.titleOfSelectedItem];
@@ -419,7 +473,13 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
             _instructions.stringValue = @"Fix the last word before the cursor. If you select text, KeyTurn fixes that instead.";
             break;
         case keyturn::Mode::Phrase:
-            _instructions.stringValue = @"Fix up to eight words before the cursor. If you select text, KeyTurn fixes that instead.";
+            _instructions.stringValue = @"Fix words before the cursor up to the limit. Selected text takes priority and has no word limit.";
+            break;
+        case keyturn::Mode::Sentence:
+            _instructions.stringValue = @"Fix text back to a sentence ending, line break, tab or change of script. Selected text takes priority.";
+            break;
+        case keyturn::Mode::Line:
+            _instructions.stringValue = @"Fix this line up to the cursor. Stop at a line break, tab or change of script.";
             break;
         case keyturn::Mode::Selection:
             _instructions.stringValue = @"Select text in an editable field first. KeyTurn replaces it as plain text.";
@@ -556,7 +616,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
         _selection = selectedText(_field);
         _hasRange = _field && selectedRange(_field, _range);
         if (!_selection.length && _hasRange && _range.length == 0 && mode != keyturn::Mode::Selection) {
-            _selection = recentText(_field, _range.location, mode);
+            _selection = recentText(_field, _range.location, mode, static_cast<int>(_wordPicker.indexOfSelectedItem + 1));
             if (!_selection.length) {
                 [self finish:@"No accessible text before the cursor. Select text first or use Clipboard only."];
                 return;

@@ -1,6 +1,7 @@
 #include "layout.hpp"
 #include "recent.hpp"
 #include "build_info.h"
+#include "github_mark.h"
 
 #include <atspi/atspi.h>
 #include <gtk/gtk.h>
@@ -175,15 +176,47 @@ constexpr const char* modifierNames[] = {"Ctrl + Alt", "Ctrl + Shift", "Super + 
 struct Action {
     Mode mode;
     const char* title;
+    const char* description;
     const char* hint;
 };
 
 constexpr Action actions[] = {
-    {Mode::Word, "Last word", "Fix the last word before the caret. Selected text takes priority."},
-    {Mode::Phrase, "Recent phrase", "Fix up to eight words before the caret. Selected text takes priority."},
-    {Mode::Selection, "Selection only", "Select the text to fix, then press and release the shortcut."},
-    {Mode::Clipboard, "Clipboard only", "Copy text, press the shortcut, then paste the converted text."},
+    {Mode::Word, "Last word", "Fix the word before the caret.",
+     "Fix the last word before the caret. Selected text takes priority."},
+    {Mode::Phrase, "Recent phrase", "Choose how many recent words to fix.",
+     "Fix up to your word limit before the caret. Selected text takes priority."},
+    {Mode::Sentence, "Current sentence", "Fix text since the last sentence or line break.",
+     "Stop at sentence punctuation, a new line, a tab or a change of script. Selected text takes priority."},
+    {Mode::Line, "Current line", "Fix this line, even across sentences.",
+     "Fix this line up to the caret. Stop at a line break, tab or change of script. Selected text takes priority."},
+    {Mode::Selection, "Selection only", "Fix only the text you select.",
+     "Select the text to fix, then press and release the shortcut."},
+    {Mode::Clipboard, "Clipboard only", "Convert copied text for you to paste.",
+     "Copy text, press the shortcut, then paste the converted text."},
 };
+
+GtkWidget* actionPicker(int mode) {
+    // The popup and closed cell share a renderer and row paths. Give the
+    // closed cell just the titles, and keep plain names in column 0 for ATK.
+    Object<GtkListStore> menu(gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING));
+    Object<GtkListStore> titles(gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING));
+    int index = 0;
+    for (std::size_t i = 0; i < std::size(actions); ++i) {
+        const auto& item = actions[i];
+        Text markup(g_markup_printf_escaped("<b>%s</b>\n<small>%s</small>", item.title, item.description), g_free);
+        gtk_list_store_insert_with_values(menu.get(), nullptr, -1, 0, item.title, 1, markup.get(), -1);
+        gtk_list_store_insert_with_values(titles.get(), nullptr, -1, 1, item.title, -1);
+        if (int(item.mode) == mode) index = int(i);
+    }
+    auto* picker = gtk_combo_box_new_with_model(GTK_TREE_MODEL(menu.get()));
+    auto* cell = gtk_cell_renderer_text_new();
+    gtk_cell_layout_pack_start(GTK_CELL_LAYOUT(picker), cell, TRUE);
+    gtk_cell_layout_add_attribute(GTK_CELL_LAYOUT(picker), cell, "markup", 1);
+    gtk_cell_view_set_model(GTK_CELL_VIEW(gtk_bin_get_child(GTK_BIN(picker))), GTK_TREE_MODEL(titles.get()));
+    gtk_combo_box_set_popup_fixed_width(GTK_COMBO_BOX(picker), FALSE);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(picker), index);
+    return picker;
+}
 
 constexpr const char* noCaret = "No accessible caret. Select text first or use Clipboard only.";
 
@@ -308,6 +341,7 @@ class App {
     GtkClipboard* clipboard = nullptr;
     GtkWidget *window = nullptr, *layouts = nullptr, *status = nullptr, *instructions = nullptr;
     GtkWidget *modifier = nullptr, *letter = nullptr, *action = nullptr, *overrideList = nullptr;
+    GtkWidget *phraseRow = nullptr, *phraseWords = nullptr;
     GtkWidget *source = nullptr, *options = nullptr, *switchLayout = nullptr;
     GKeyFile* config = g_key_file_new();
     std::string configPath = std::string(g_get_user_config_dir()) + "/keyturn/settings.ini";
@@ -410,7 +444,7 @@ class App {
         if (!recent.context) return noCaret;
         std::u16string_view before(reinterpret_cast<const char16_t*>(recent.context.get()), size);
         if (before.size() > keyturn::contextLimit) before.remove_prefix(before.size() - keyturn::contextLimit);
-        auto start = keyturn::recentStart(before, mode);
+        auto start = keyturn::recentStart(before, mode, gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(phraseWords)));
         if (start == before.npos) return nothing;
         recent.suffix = before.substr(start);
         int length = std::count_if(recent.suffix.begin(), recent.suffix.end(),
@@ -664,6 +698,7 @@ class App {
             g_key_file_set_boolean(config, "X11", "switchLayout", gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(switchLayout)));
             if (canSimulate) {
                 g_key_file_set_integer(config, "X11", "mode", int(currentAction().mode));
+                g_key_file_set_integer(config, "X11", "phraseWords", gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(phraseWords)));
                 g_key_file_remove_key(config, "X11", "clipboard", nullptr);
             }
         } else {
@@ -683,8 +718,10 @@ class App {
         if (x) {
             keyboard.readLive(map, x);
             bind();
-            std::string hint = currentAction().hint;
-            if (currentAction().mode != Mode::Clipboard)
+            const auto& choice = currentAction();
+            gtk_widget_set_visible(phraseRow, choice.mode == Mode::Phrase);
+            std::string hint = choice.hint;
+            if (choice.mode != Mode::Clipboard)
                 hint += " Uses Ctrl+Insert and Ctrl+V. Only plain clipboard text can be restored.";
             gtk_label_set_text(GTK_LABEL(instructions), hint.c_str());
         } else {
@@ -748,27 +785,38 @@ class App {
             gtk_container_add(GTK_CONTAINER(row), modifier);
             gtk_container_add(GTK_CONTAINER(row), letter);
             gtk_container_add(GTK_CONTAINER(options), row);
-            auto* actionRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-            action = gtk_combo_box_text_new();
-            auto* actionTitle = gtk_label_new_with_mnemonic("_Action");
-            gtk_label_set_xalign(GTK_LABEL(actionTitle), 0);
-            gtk_label_set_mnemonic_widget(GTK_LABEL(actionTitle), action);
             int mode = int(Mode::Word);
             if (!canSimulate) mode = int(Mode::Clipboard);
             else if (g_key_file_has_key(config, "X11", "mode", nullptr))
                 mode = g_key_file_get_integer(config, "X11", "mode", nullptr);
             else if (g_key_file_get_boolean(config, "X11", "clipboard", nullptr))
                 mode = int(Mode::Clipboard);
-            int index = 0;
-            for (std::size_t i = 0; i < std::size(actions); ++i) {
-                gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(action), actions[i].title);
-                if (int(actions[i].mode) == mode) index = int(i);
-            }
-            gtk_combo_box_set_active(GTK_COMBO_BOX(action), index);
+            auto* actionRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+            action = actionPicker(mode);
             gtk_widget_set_sensitive(action, canSimulate);
+            auto* actionTitle = gtk_label_new_with_mnemonic("_Action");
+            gtk_label_set_xalign(GTK_LABEL(actionTitle), 0);
+            gtk_label_set_mnemonic_widget(GTK_LABEL(actionTitle), action);
             gtk_box_pack_start(GTK_BOX(actionRow), actionTitle, TRUE, TRUE, 0);
             gtk_container_add(GTK_CONTAINER(actionRow), action);
             gtk_container_add(GTK_CONTAINER(options), actionRow);
+
+            phraseRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+            phraseWords = gtk_spin_button_new_with_range(1, keyturn::maxPhraseWords, 1);
+            int words = g_key_file_get_integer(config, "X11", "phraseWords", nullptr);
+            if (words < 1 || words > keyturn::maxPhraseWords) words = keyturn::defaultPhraseWords;
+            gtk_spin_button_set_value(GTK_SPIN_BUTTON(phraseWords), words);
+            auto* wordTitle = gtk_label_new_with_mnemonic("_Word limit");
+            gtk_label_set_xalign(GTK_LABEL(wordTitle), 0);
+            gtk_label_set_mnemonic_widget(GTK_LABEL(wordTitle), phraseWords);
+            gtk_box_pack_start(GTK_BOX(phraseRow), wordTitle, TRUE, TRUE, 0);
+            gtk_container_add(GTK_CONTAINER(phraseRow), phraseWords);
+            gtk_container_add(GTK_CONTAINER(options), phraseRow);
+            g_signal_connect(phraseWords, "value-changed", G_CALLBACK(+[](GtkSpinButton*, gpointer data) {
+                auto& app = *static_cast<App*>(data);
+                if (!app.save()) app.message("Could not save your settings.");
+            }), this);
+
             switchLayout = gtk_check_button_new_with_mnemonic("Switch _keyboard layout after correction");
             gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(switchLayout),
                 !g_key_file_has_key(config, "X11", "switchLayout", nullptr) ||
@@ -836,8 +884,20 @@ public:
         gtk_label_set_markup(GTK_LABEL(heading), "<big><b>Keyboard layouts</b></big>");
         auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
         gtk_box_pack_start(GTK_BOX(header), heading, TRUE, TRUE, 0);
+        auto* repo = gtk_link_button_new_with_label(KEYTURN_REPOSITORY, "");
+        Object<GInputStream> stream(g_memory_input_stream_new_from_data(githubMark, sizeof(githubMark), nullptr));
+        Object<GdkPixbuf> mark(gdk_pixbuf_new_from_stream_at_scale(stream.get(), 20, 20, TRUE, nullptr, nullptr));
+        gtk_button_set_image(GTK_BUTTON(repo), gtk_image_new_from_pixbuf(mark.get()));
+        gtk_button_set_always_show_image(GTK_BUTTON(repo), TRUE);
+        gtk_widget_set_tooltip_text(repo, "KeyTurn on GitHub");
+        atk_object_set_name(gtk_widget_get_accessible(repo), "KeyTurn on GitHub");
+        gtk_box_pack_end(GTK_BOX(header), repo, FALSE, FALSE, 0);
         gtk_box_pack_end(GTK_BOX(header), label(KEYTURN_RELEASE), FALSE, FALSE, 0);
         gtk_container_add(GTK_CONTAINER(body), header);
+        auto* credits = label(nullptr);
+        gtk_label_set_markup(GTK_LABEL(credits),
+            "Created by <a href=\"" KEYTURN_WEBSITE "\">" KEYTURN_AUTHOR "</a>");
+        gtk_container_add(GTK_CONTAINER(body), credits);
         layouts = label(nullptr);
         gtk_container_add(GTK_CONTAINER(body), layouts);
         gtk_container_add(GTK_CONTAINER(body), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
@@ -850,11 +910,6 @@ public:
         atk_object_set_role(gtk_widget_get_accessible(status), ATK_ROLE_STATUSBAR);
         gtk_container_add(GTK_CONTAINER(body), status);
         gtk_container_add(GTK_CONTAINER(body), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-        auto* credits = label(nullptr);
-        gtk_label_set_markup(GTK_LABEL(credits),
-            "Created by " KEYTURN_AUTHOR "  ·  <a href=\"" KEYTURN_WEBSITE "\">mamood.ir</a>"
-            "  ·  <a href=\"" KEYTURN_REPOSITORY "\">GitHub</a>");
-        gtk_container_add(GTK_CONTAINER(body), credits);
         gtk_container_add(GTK_CONTAINER(body), label("Closing keeps KeyTurn running. Launch it again to reopen settings."));
         auto* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         auto* quit = gtk_button_new_with_mnemonic("_Quit");

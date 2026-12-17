@@ -30,20 +30,22 @@ bool boundary(char16_t c) {
 }
 } // namespace
 
-std::size_t recentStart(View prefix, Mode mode) {
-    if (mode != Mode::Word && mode != Mode::Phrase) return View::npos;
+std::size_t recentStart(View prefix, Mode mode, int phraseWords) {
+    if (mode == Mode::Selection || mode == Mode::Clipboard) return View::npos;
+    const bool boundedByWords = mode == Mode::Word || mode == Mode::Phrase;
     const auto floor = prefix.size() > contextLimit ? prefix.size() - contextLimit : 0;
     auto cursor = prefix.size();
     while (cursor > floor && space(prefix[cursor - 1])) --cursor;
     auto start = View::npos;
     Script language = Script::Neutral;
-    const int limit = mode == Mode::Word ? 1 : 8;
-    for (int words = 0; words < limit && cursor > floor; ++words) {
-        if (words && View(u".,;:!?…،؛؟。").find(prefix[cursor - 1]) != View::npos) break;
+    const int limit = mode == Mode::Word ? 1 : phraseWords;
+    for (int words = 0; cursor > floor && (!boundedByWords || words < limit); ++words) {
+        if (boundedByWords && words && View(u".,;:!?…،؛؟。").find(prefix[cursor - 1]) != View::npos) break;
         bool letters = false;
         while (cursor > floor) {
             const char16_t c = prefix[cursor - 1];
             if (space(c) || boundary(c)) break;
+            if (mode == Mode::Sentence && View(u".!?…؟۔。！？").find(c) != View::npos) break;
             const auto group = script(c);
             if (group != Script::Neutral) {
                 if (language != Script::Neutral && language != group) break;
@@ -53,11 +55,14 @@ std::size_t recentStart(View prefix, Mode mode) {
             --cursor;
         }
         // Never take a word cut off by a bounded accessibility query.
-        if (!letters || (cursor == floor && prefix.size() >= contextLimit)) break;
-        start = cursor;
+        if (cursor == floor && prefix.size() >= contextLimit) break;
+        if (letters) start = cursor;
+        else if (boundedByWords) break;
         if (cursor == floor || !space(prefix[cursor - 1])) break;
         --cursor;
-        if (cursor == floor || space(prefix[cursor - 1])) break;
+        if (!boundedByWords) {
+            while (cursor > floor && space(prefix[cursor - 1])) --cursor;
+        } else if (cursor > floor && space(prefix[cursor - 1])) break;
     }
     return start;
 }

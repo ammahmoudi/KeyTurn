@@ -22,18 +22,22 @@ KeyTurn maps the same physical keys to your next installed layout. It doesn't tr
 
 ## Settings
 
-| Windows · custom shortcut and Recent phrase | Linux X11 · default shortcut and Last word |
-| :---: | :---: |
-| ![Windows settings with Alt + Shift + A, US and two Persian layouts](screenshots/windows.png) | ![GTK settings with Ctrl + Alt + K and English and Russian layouts](screenshots/linux.png) |
+| Windows · phrase limit | Windows · choosing a mode | Linux X11 · phrase limit |
+| :---: | :---: | :---: |
+| ![Windows settings with Recent phrase set to eight words](screenshots/windows.png) | ![What to fix menu with a description under each mode](screenshots/modes.png) | ![GTK settings with a custom word limit](screenshots/linux.png) |
 
 | Action | What changes |
 | --- | --- |
 | **Last word** (default) | The word before the cursor. Trailing spaces stay in place. |
-| **Recent phrase** | Up to eight words before the cursor. Stops at a sentence boundary, line break, tab, double space or recognized script change. |
+| **Recent phrase** | Up to **1–32 words** (default **8**). Choose this mode to reveal the word limit. Stops early at a line break, tab, double space, script change or punctuation followed by a space. |
+| **Current sentence** | Text since Enter, a tab, a script change or a sentence-ending mark such as `.`, `!`, `?`, `؟` or `。`. Ignores the phrase limit. Commas and double spaces do not end the sentence. |
+| **Current line** | The text before the cursor on this line, even across several sentences. Stops at Enter, a tab or a script change, not at visual wrapping. |
 | **Selection only** | Only text you explicitly select. |
 | **Clipboard only** | Copy text, press the shortcut, then paste the converted plain text yourself. |
 
-A selection takes priority in both cursor modes. “Recent” describes position, not time: KeyTurn examines up to 256 UTF-16 units before the cursor when you press the shortcut. Use Last word or a selection if a phrase might include earlier text you want to keep.
+**Example:** For `Keep this. sghl sghl sghl` with US English → Persian, a two-word limit changes the last two words. **Current sentence** changes all three and leaves `Keep this.` alone. A period counts even without a following space. If you have already ended a sentence, select it explicitly.
+
+A selection takes priority in all four cursor modes. KeyTurn looks back up to 256 UTF-16 units only when the shortcut fires. It doesn’t monitor typing or time your pauses. Use a selection for longer text or when a period belongs to an abbreviation, number or layout-specific key.
 
 ## Desktop support
 
@@ -52,16 +56,16 @@ A selection takes priority in both cursor modes. “Recent” describes position
 
 ## Performance
 
-Measured on **KeyTurn v0.4.1, build 8**, Windows 11 Pro x64 (26100), AMD Ryzen 7 7435HS, MSVC 19.42 Release. These are observations from one machine, not limits or cross-platform estimates.
+Measured on **KeyTurn v0.5.0, build 9**, Windows 11 Pro x64 (26100), AMD Ryzen 7 7435HS, MSVC 19.42 Release. These are observations from one machine, not limits or cross-platform estimates.
 
 | Measurement | Result |
 | --- | ---: |
-| Standalone Windows executable | 310.5 KiB |
-| Idle private memory | 2.27 MiB |
-| Idle working set, including shared pages | 15.60 MiB |
+| Standalone Windows executable | 316.5 KiB |
+| Idle private memory | 2.39 MiB |
+| Idle working set, including shared pages | 16.61 MiB |
 | Process CPU time over 1.05 seconds idle | 0 ms recorded |
-| Native text correction, median | 26.2 ms |
-| Native text correction, 95th percentile | 31.6 ms |
+| Native text correction, median | 26.0 ms |
+| Native text correction, 95th percentile | 31.1 ms |
 
 **Idle:** launched with `--background`, settings hidden, before the first correction. Private bytes measure committed memory specific to the process; the working set includes resident shared libraries. A zero CPU delta means no increase was recorded during this short sample, not that the app never uses CPU.
 
