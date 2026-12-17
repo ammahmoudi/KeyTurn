@@ -1,15 +1,42 @@
 #include <windows.h>
 #include "resource.h"
+#include "build_info.h"
 
 IDI_KEYTURN ICON "keyturn.ico"
 
-IDD_SETTINGS DIALOGEX 0, 0, 276, 260
+1 VERSIONINFO
+FILEVERSION KEYTURN_FILE_VERSION
+PRODUCTVERSION KEYTURN_FILE_VERSION
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", KEYTURN_AUTHOR
+            VALUE "FileDescription", "KeyTurn keyboard layout corrector"
+            VALUE "FileVersion", KEYTURN_FILE_VERSION_TEXT
+            VALUE "InternalName", "KeyTurn"
+            VALUE "OriginalFilename", "KeyTurn.exe"
+            VALUE "ProductName", "KeyTurn"
+            VALUE "ProductVersion", KEYTURN_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+
+IDD_SETTINGS DIALOGEX 0, 0, 276, 279
 STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 CAPTION "KeyTurn"
 FONT 10, "Segoe UI"
 BEGIN
     ICON IDI_KEYTURN, IDC_MARK, 15, 15, 20, 20, SS_REALSIZECONTROL
-    LTEXT "KeyTurn", IDC_HEADING, 44, 11, 208, 17
+    LTEXT "KeyTurn", IDC_HEADING, 44, 11, 92, 17
+    RTEXT KEYTURN_RELEASE, -1, 137, 15, 124, 13
     LTEXT "Fix text typed with the wrong keyboard layout.", -1, 44, 30, 222, 13
     CONTROL "", -1, "Static", SS_ETCHEDHORZ, 15, 51, 246, 1
     LTEXT "&Shortcut", IDC_SHORTCUT, 15, 65, 75, 12
@@ -24,6 +51,7 @@ BEGIN
     AUTOCHECKBOX "Switch &keyboard layout after correction", IDC_SWITCH_LAYOUT, 15, 185, 246, 14
     AUTOCHECKBOX "Start KeyTurn when I sign in", IDC_STARTUP, 15, 205, 246, 14
     CONTROL "", -1, "Static", SS_ETCHEDHORZ, 15, 228, 246, 1
-    LTEXT "", IDC_STATUS, 15, 238, 174, 18
-    DEFPUSHBUTTON "Save", IDOK, 199, 234, 62, 20
+    CONTROL "", IDC_CREDITS, "SysLink", WS_TABSTOP, 15, 237, 246, 14
+    LTEXT "", IDC_STATUS, 15, 257, 174, 18
+    DEFPUSHBUTTON "Save", IDOK, 199, 253, 62, 20
 END

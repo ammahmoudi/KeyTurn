@@ -17,13 +17,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libx11-dev libxtst-dev libxkbcommon-dev xkb-data libatspi2.0-dev
       - name: Configure
+        id: configure
         shell: bash
         run: |
           args=()
           if [[ "$RUNNER_OS" == macOS ]]; then
             args+=(-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64')
           fi
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "${args[@]}"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKEYTURN_BUILD_NUMBER="$GITHUB_RUN_NUMBER" "${args[@]}"
+          echo "artifact=$(cat build/artifact-name.txt)" >> "$GITHUB_OUTPUT"
       - run: cmake --build build --config Release --parallel
       - run: ctest --test-dir build -C Release --output-on-failure
       - run: cmake --install build --prefix package --config Release
@@ -37,7 +39,7 @@ jobs:
         run: tar -czf KeyTurn-Linux.tar.gz -C package bin share
       - uses: actions/upload-artifact@v7
         with:
-          name: KeyTurn-${{ runner.os }}
+          name: ${{ steps.configure.outputs.artifact }}-${{ runner.os }}
           path: |
             package/KeyTurn.exe
             KeyTurn-macOS.zip

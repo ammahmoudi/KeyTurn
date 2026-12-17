@@ -1,5 +1,6 @@
 #include "layout.hpp"
 #include "recent.hpp"
+#include "build_info.h"
 
 #include <atspi/atspi.h>
 #include <gtk/gtk.h>
@@ -833,7 +834,10 @@ public:
         gtk_container_add(GTK_CONTAINER(window), body);
         auto* heading = label(nullptr);
         gtk_label_set_markup(GTK_LABEL(heading), "<big><b>Keyboard layouts</b></big>");
-        gtk_container_add(GTK_CONTAINER(body), heading);
+        auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+        gtk_box_pack_start(GTK_BOX(header), heading, TRUE, TRUE, 0);
+        gtk_box_pack_end(GTK_BOX(header), label(KEYTURN_RELEASE), FALSE, FALSE, 0);
+        gtk_container_add(GTK_CONTAINER(body), header);
         layouts = label(nullptr);
         gtk_container_add(GTK_CONTAINER(body), layouts);
         gtk_container_add(GTK_CONTAINER(body), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
@@ -846,6 +850,11 @@ public:
         atk_object_set_role(gtk_widget_get_accessible(status), ATK_ROLE_STATUSBAR);
         gtk_container_add(GTK_CONTAINER(body), status);
         gtk_container_add(GTK_CONTAINER(body), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+        auto* credits = label(nullptr);
+        gtk_label_set_markup(GTK_LABEL(credits),
+            "Created by " KEYTURN_AUTHOR "  ·  <a href=\"" KEYTURN_WEBSITE "\">mamood.ir</a>"
+            "  ·  <a href=\"" KEYTURN_REPOSITORY "\">GitHub</a>");
+        gtk_container_add(GTK_CONTAINER(body), credits);
         gtk_container_add(GTK_CONTAINER(body), label("Closing keeps KeyTurn running. Launch it again to reopen settings."));
         auto* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         auto* quit = gtk_button_new_with_mnemonic("_Quit");

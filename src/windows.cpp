@@ -1,5 +1,6 @@
 #include "windows_input.hpp"
 #include "resource.h"
+#include "build_info.h"
 
 #include <commctrl.h>
 #include <shellapi.h>
@@ -139,6 +140,9 @@ void initialize(HWND hwnd) {
     titleFont = CreateFontIndirectW(&font);
     SetWindowFont(GetDlgItem(hwnd, IDC_HEADING), titleFont, FALSE);
     SetWindowFont(GetDlgItem(hwnd, IDC_LAYOUT_LABEL), labelFont, FALSE);
+    SetDlgItemTextW(hwnd, IDC_CREDITS,
+        L"Created by " KEYTURN_AUTHOR L"   ·   <a href=\"" KEYTURN_WEBSITE L"\">mamood.ir</a>"
+        L"   ·   <a href=\"" KEYTURN_REPOSITORY L"\">GitHub</a>");
     for (auto label : labels) ComboBox_AddString(GetDlgItem(hwnd, IDC_MODIFIERS), label);
     for (int i = 0; i < 37; ++i) {
         wchar_t label[4]{};
@@ -166,6 +170,16 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         initialize(hwnd);
         if (!l || !binding) showSettings(hwnd);
         return TRUE;
+    case WM_NOTIFY: {
+        const auto* header = reinterpret_cast<const NMHDR*>(l);
+        if (header->idFrom != IDC_CREDITS || (header->code != NM_CLICK && header->code != NM_RETURN))
+            return FALSE;
+        const auto& item = reinterpret_cast<const NMLINK*>(l)->item;
+        const auto* url = item.iLink == 0 ? L"" KEYTURN_WEBSITE : L"" KEYTURN_REPOSITORY;
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            notify(L"Could not open your browser.");
+        return TRUE;
+    }
     case WM_COMMAND:
         switch (LOWORD(w)) {
         case IDC_MODE: if (HIWORD(w) == CBN_SELCHANGE) updateHint(hwnd); break;
@@ -237,7 +251,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int) {
         }
         return 0;
     }
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_LINK_CLASS};
     InitCommonControlsEx(&controls);
     HWND hwnd = CreateDialogParamW(instance, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, dialog, background);
     if (!hwnd) return 1;

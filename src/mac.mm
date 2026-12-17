@@ -4,6 +4,7 @@
 
 #include "layout.hpp"
 #include "recent.hpp"
+#include "build_info.h"
 
 #include <algorithm>
 #include <iterator>
@@ -270,6 +271,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 438, 320)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:YES];
     _window.title = @"KeyTurn Settings";
+    _window.subtitle = @KEYTURN_RELEASE;
     _window.releasedWhenClosed = NO;
     _modifierPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     [_modifierPicker addItemsWithTitles:@[@"Control + Option", @"Control + Shift", @"Command + Option",
@@ -315,12 +317,22 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSBox *divider = [NSBox new];
     divider.boxType = NSBoxSeparator;
     [divider.widthAnchor constraintEqualToConstant:390].active = YES;
+    NSTextField *credits = paragraph();
+    credits.selectable = YES;
+    credits.allowsEditingTextAttributes = YES;
+    NSMutableAttributedString *byline = [[NSMutableAttributedString alloc]
+        initWithString:@"Created by " KEYTURN_AUTHOR "   ·   mamood.ir   ·   GitHub"
+        attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:12],
+                     NSForegroundColorAttributeName: NSColor.secondaryLabelColor}];
+    [byline addAttribute:NSLinkAttributeName value:@KEYTURN_WEBSITE range:[byline.string rangeOfString:@"mamood.ir"]];
+    [byline addAttribute:NSLinkAttributeName value:@KEYTURN_REPOSITORY range:[byline.string rangeOfString:@"GitHub"]];
+    credits.attributedStringValue = byline;
     _status = paragraph();
     NSButton *done = [NSButton buttonWithTitle:@"Done" target:_window action:@selector(performClose:)];
     done.keyEquivalent = @"\r";
     NSStackView *stack = [NSStackView stackViewWithViews:@[
         row(@[shortcut, _modifierPicker, _letterPicker]), hint, row(@[action, _actionPicker]), _instructions, _permission,
-        row(@[layouts, keyboard]), _layoutNames, switchLayout, divider, _status, done]];
+        row(@[layouts, keyboard]), _layoutNames, switchLayout, divider, credits, _status, done]];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
     stack.alignment = NSLayoutAttributeLeading;
     stack.spacing = 10;
