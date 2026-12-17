@@ -3,6 +3,8 @@
 #include "resource.h"
 #include <windows.h>
 #include <commctrl.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <initializer_list>
 #include <windowsx.h>
 
@@ -65,6 +67,65 @@ class SettingsStyle {
         RestoreDC(dc, saved);
     }
 
+    static void picker(const DRAWITEMSTRUCT& item) {
+        const HDC dc = item.hDC;
+        const int saved = SaveDC(dc);
+        const bool field = (item.itemState & ODS_COMBOBOXEDIT) != 0;
+        const bool selected = !field && (item.itemState & ODS_SELECTED);
+        const bool focused = (item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS;
+        FillRect(dc, &item.rcItem, GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+        if (item.itemID != static_cast<UINT>(-1)) {
+            wchar_t value[64]{};
+            const auto length = ComboBox_GetLBTextLen(item.hwndItem, item.itemID);
+            if (length > 0 && length < static_cast<int>(ARRAYSIZE(value)))
+                ComboBox_GetLBText(item.hwndItem, item.itemID, value);
+            SelectObject(dc, GetWindowFont(item.hwndItem));
+            SetTextColor(dc, GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
+            SetBkMode(dc, TRANSPARENT);
+            RECT text = item.rcItem;
+            text.left += MulDiv(field ? 8 : 10, GetDpiForWindow(item.hwndItem), 96);
+            DrawTextW(dc, value, -1, &text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        if (focused) {
+            if (field) FrameRect(dc, &item.rcItem, GetSysColorBrush(COLOR_HIGHLIGHT));
+            else DrawFocusRect(dc, &item.rcItem);
+        }
+        RestoreDC(dc, saved);
+    }
+
+    // The track and thumb share a centerline. Round caps avoid seams at fractional DPI.
+    static void toggle(HDC dc, RECT track, bool on, bool hot, COLORREF blue) {
+        struct DrawingSession {
+            ULONG_PTR token{};
+            DrawingSession() {
+                Gdiplus::GdiplusStartupInput input;
+                Gdiplus::GdiplusStartup(&token, &input, nullptr);
+            }
+            ~DrawingSession() { if (token) Gdiplus::GdiplusShutdown(token); }
+        };
+        static DrawingSession session;
+        Gdiplus::Graphics graphics(dc);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        const float radius = (track.bottom - track.top) * 0.5f;
+        const float left = track.left + radius, right = track.right - radius, y = track.top + radius;
+        Gdiplus::Color color;
+        color.SetFromCOLORREF(on ? blue : secondary);
+        Gdiplus::Pen stroke(color, radius * 2);
+        stroke.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapFlat);
+        graphics.DrawLine(&stroke, left, y, right, y);
+        if (!on) {
+            color.SetFromCOLORREF(hot ? edge : canvas);
+            stroke.SetColor(color);
+            stroke.SetWidth(radius * 1.8f);
+            graphics.DrawLine(&stroke, left, y, right, y);
+        }
+        const float thumb = radius * (hot ? 0.7f : 0.6f);
+        color.SetFromCOLORREF(on ? card : secondary);
+        Gdiplus::SolidBrush fill(color);
+        graphics.FillEllipse(&fill, (on ? right : left) - thumb, y - thumb, thumb * 2, thumb * 2);
+    }
+
     void button(const NMCUSTOMDRAW& draw) const {
         const HWND control = draw.hdr.hwndFrom;
         const HDC dc = draw.hdc;
@@ -94,11 +155,7 @@ class SettingsStyle {
             const bool on = Button_GetCheck(control) == BST_CHECKED;
             const int mid = (r.top + r.bottom) / 2;
             RECT track{r.right - scale(43), mid - scale(10), r.right - scale(3), mid + scale(10)};
-            rounded(dc, track, scale(20), on ? blue : hot ? edge : canvas, on ? blue : secondary);
-            const int x = on ? track.right - scale(10) : track.left + scale(10);
-            const int radius = scale(hot ? 7 : 6);
-            const COLORREF knob = on ? card : secondary;
-            rounded(dc, {x - radius, mid - radius, x + radius, mid + radius}, radius * 2, knob, knob);
+            toggle(dc, track, on, hot, blue);
             r.right = track.left - scale(9);
             r.left += scale(3);
             DrawTextW(dc, text, -1, &r, flags);
@@ -141,9 +198,10 @@ public:
         spec.lfHeight = MulDiv(size, 14, 10);
         icons = CreateFontIndirectW(&spec);
         const int height = units(window, {0, 0, 0, 12}).bottom;
+        const int rowHeight = units(window, {0, 0, 0, 15}).bottom;
         for (int id : {IDC_MODIFIERS, IDC_KEY, IDC_MODE}) {
             SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), height);
-            SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, 0, height);
+            SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, 0, rowHeight);
         }
     }
 
@@ -154,6 +212,12 @@ public:
     }
 
     INT_PTR paint(HWND window, UINT msg, WPARAM w, LPARAM l, bool error) const {
+        if (msg == WM_DRAWITEM) {
+            const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(l);
+            if (item.CtlType != ODT_COMBOBOX) return FALSE;
+            picker(item);
+            return TRUE;
+        }
         if (highContrast) return FALSE;
         if (msg == WM_ERASEBKGND) {
             background(window, reinterpret_cast<HDC>(w));
@@ -162,8 +226,7 @@ public:
         if (msg == WM_CTLCOLORSTATIC) {
             const int id = GetDlgCtrlID(reinterpret_cast<HWND>(l));
             const HDC dc = reinterpret_cast<HDC>(w);
-            const bool outer = id == IDC_HEADING || id == IDC_DESCRIPTION ||
-                id == IDC_VERSION || id == IDC_CREDITS || id == IDC_STATUS;
+            const bool outer = id == IDC_HEADING || id == IDC_VERSION || id == IDC_CREDITS || id == IDC_STATUS;
             const COLORREF fill = outer ? canvas : card;
             SetBkColor(dc, fill);
             SetTextColor(dc, id == IDC_STATUS && error ? RGB(169, 34, 38) :

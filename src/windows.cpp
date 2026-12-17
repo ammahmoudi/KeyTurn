@@ -191,6 +191,7 @@ void initialize(HWND hwnd) {
         L"Created by " KEYTURN_AUTHOR L"   ·   <a href=\"" KEYTURN_WEBSITE L"\">mamood.ir</a>"
         L"   ·   <a href=\"" KEYTURN_REPOSITORY L"\">GitHub</a>");
     for (auto label : labels) ComboBox_AddString(GetDlgItem(hwnd, IDC_MODIFIERS), label);
+    SendDlgItemMessageW(hwnd, IDC_KEY, CB_SETMINVISIBLE, 8, 0);
     for (int i = 0; i < 37; ++i) {
         wchar_t label[4]{};
         if (i < 26) label[0] = static_cast<wchar_t>('A' + i);
@@ -234,6 +235,7 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         if (LOWORD(w) != WA_INACTIVE && IsWindowVisible(hwnd) && !IsIconic(hwnd))
             refreshLayouts(hwnd, false);
         return FALSE;
+    case WM_DRAWITEM:
     case WM_ERASEBKGND:
     case WM_CTLCOLORSTATIC:
         return style.paint(hwnd, msg, w, l, statusError);

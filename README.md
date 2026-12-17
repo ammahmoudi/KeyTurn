@@ -52,16 +52,16 @@ A selection takes priority in both cursor modes. “Recent” describes position
 
 ## Performance
 
-Measured on **KeyTurn v0.4.0, build 7**, Windows 11 Pro x64 (26100), AMD Ryzen 7 7435HS, MSVC 19.42 Release. These are observations from one machine, not limits or cross-platform estimates.
+Measured on **KeyTurn v0.4.1, build 8**, Windows 11 Pro x64 (26100), AMD Ryzen 7 7435HS, MSVC 19.42 Release. These are observations from one machine, not limits or cross-platform estimates.
 
 | Measurement | Result |
 | --- | ---: |
-| Standalone Windows executable | 304.5 KiB |
-| Idle private memory | 2.26 MiB |
+| Standalone Windows executable | 310.5 KiB |
+| Idle private memory | 2.27 MiB |
 | Idle working set, including shared pages | 15.60 MiB |
 | Process CPU time over 1.05 seconds idle | 0 ms recorded |
-| Native text correction, median | 25.6 ms |
-| Native text correction, 95th percentile | 31.2 ms |
+| Native text correction, median | 26.2 ms |
+| Native text correction, 95th percentile | 31.6 ms |
 
 **Idle:** launched with `--background`, settings hidden, before the first correction. Private bytes measure committed memory specific to the process; the working set includes resident shared libraries. A zero CPU delta means no increase was recorded during this short sample, not that the app never uses CPU.
 
