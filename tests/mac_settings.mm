@@ -17,7 +17,7 @@ int main() {
         NSWindow *window = [delegate buildSettings];
         [delegate loadLayouts];
         [delegate refreshSettings];
-        [window orderFront:nil];
+        [window makeKeyAndOrderFront:nil];
         [window displayIfNeeded];
         NSView *body = window.contentView;
         NSPopUpButton *action = (NSPopUpButton *)findControl(body, @"What to fix");

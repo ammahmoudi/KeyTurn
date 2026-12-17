@@ -18,9 +18,11 @@ KeyTurn maps the same physical keys to your next installed layout. It doesn't tr
 3. Run **KeyTurn.exe** on Windows, **KeyTurn.app** on macOS, or **bin/keyturn** on Linux. On macOS and Linux, extract the inner ZIP or tarball first.
 4. In an editor, leave the cursor after the mistyped word or select the exact text to fix. Press and release **Ctrl + Alt + K** (**Control + Option + K** on macOS). On Wayland, use the [clipboard workflow](#desktop-support) instead.
 
-**Switch keyboard layout after correction** is on by default. Turn it off to change only the text. If you have more than two layouts, repeat the shortcut to cycle through them. Reselect the result if needed. Use your editor’s Undo to revert the text.
+**Switch layout after correction** is on by default on Windows, macOS and X11. Turn it off to change only the text. If you have more than two layouts, repeat the shortcut to cycle through them. Reselect the result if needed. Use your editor’s Undo to revert the text.
 
 ## Settings
+
+Choose your shortcut and **What to fix** in the first card. Check the keyboard order and layout switch in the second. **Save** applies the changes; **Cancel** or closing the window discards them. KeyTurn keeps running in the background. The same layout uses native Windows controls, AppKit on macOS and GTK 3 on Linux, without a bundled browser.
 
 | Windows · phrase limit | Windows · choosing a mode | Linux X11 · phrase limit |
 | :---: | :---: | :---: |
@@ -45,7 +47,7 @@ A selection takes priority in all four cursor modes. KeyTurn looks back up to 25
 | --- | --- | --- |
 | Windows 10/11 | Hover over the tray icon to see the active shortcut. Click to edit, then **Save** to apply or **Cancel** to discard. **Manage keyboards** opens Windows language settings. Right-click the tray icon to quit. Optional start at sign-in. | Standard Edit fields support direct replacement. Other apps need Ctrl+C and Ctrl+V. Cursor modes also need an accessible text range. |
 | macOS 12+ | Open the keyboard menu-bar icon. Add KeyTurn to Login Items for startup. | Allow Accessibility for automatic replacement. Clipboard only doesn't need it. The packaged app is ad-hoc signed, not notarized. |
-| Linux X11 | Close to hide, relaunch to reopen, or use `keyturn --background` at login. | Configure at least two XKB groups together. Automatic replacement uses XTest, Ctrl+Insert and Ctrl+V. Cursor modes require AT-SPI support in the desktop and editor. |
+| Linux X11 | Relaunch to reopen, or use `keyturn --background` at login. The title-bar menu offers **Convert clipboard** and **Quit KeyTurn**. | Configure at least two XKB groups together. Automatic replacement uses XTest, Ctrl+Insert and Ctrl+V. Cursor modes require AT-SPI support in the desktop and editor. |
 | Linux Wayland | Assign `keyturn --convert` to a custom desktop shortcut. | Clipboard only. Copy text, trigger the shortcut, focus KeyTurn if asked, then paste manually. Switch the keyboard yourself. If detection misses layouts, enter XKB IDs such as `us,ir`. |
 
 ### Privacy and compatibility
@@ -56,18 +58,21 @@ A selection takes priority in all four cursor modes. KeyTurn looks back up to 25
 
 ## Performance
 
-Measured on **KeyTurn v0.5.0, build 9**, Windows 11 Pro x64 (26100), AMD Ryzen 7 7435HS, MSVC 19.42 Release. These are observations from one machine, not limits or cross-platform estimates.
+**KeyTurn v0.6.0, build 12** · Release builds started with `--background`, settings hidden, before the first correction. These are short samples, not guarantees. Resident memory includes shared libraries and graphics resources.
+
+| Environment | Resident memory | CPU time recorded |
+| --- | ---: | ---: |
+| Windows 11 x64 | 16.67 MiB working set (2.28 MiB private commit) | 0 ms over 1.05 s |
+| Linux X11, GTK 3.24 under Xvfb in a Debian container | 85.95 MiB RSS (33.75 MiB private resident) | 0 ticks over 1 s at 100 Hz |
+
+The Windows executable is **318 KiB**. Windows private commit and Linux private resident memory are different metrics. The virtual Linux display may have different graphics costs from a physical desktop. No macOS memory measurement yet.
+
+**Earlier correction benchmark** · KeyTurn v0.5.0, build 9, Windows 11 Pro x64 (26100), AMD Ryzen 7 7435HS, MSVC 19.42 Release.
 
 | Measurement | Result |
 | --- | ---: |
-| Standalone Windows executable | 316.5 KiB |
-| Idle private memory | 2.39 MiB |
-| Idle working set, including shared pages | 16.61 MiB |
-| Process CPU time over 1.05 seconds idle | 0 ms recorded |
 | Native text correction, median | 26.0 ms |
 | Native text correction, 95th percentile | 31.1 ms |
-
-**Idle:** launched with `--background`, settings hidden, before the first correction. Private bytes measure committed memory specific to the process; the working set includes resident shared libraries. A zero CPU delta means no increase was recorded during this short sample, not that the app never uses CPU.
 
 **Correction:** one warm-up, then 20 runs of `sghl` → `سلام` in a Win32 Edit control. Each run started in US English with Recent phrase and layout switching enabled. Timing ran from releasing Alt + Shift + A to the editor’s `EN_CHANGE` notification. It excludes the subsequent layout switch. Browser, accessibility and clipboard paths can take longer.
 

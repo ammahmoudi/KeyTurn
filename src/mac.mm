@@ -226,9 +226,11 @@ NSStackView *row(NSArray<NSView *> *views) {
 - (void)drawRect:(NSRect)dirty {
     NSBezierPath *path = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
                                                        xRadius:9 yRadius:9];
-    [color(theme::card, NSColor.controlBackgroundColor) setFill];
+    static NSColor *fill = color(theme::card, NSColor.controlBackgroundColor);
+    static NSColor *edge = color(theme::edge, NSColor.separatorColor);
+    [fill setFill];
     [path fill];
-    [color(theme::edge, NSColor.separatorColor) setStroke];
+    [edge setStroke];
     [path stroke];
     [super drawRect:dirty];
 }
@@ -464,6 +466,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     }
     cancel.keyEquivalent = @"\033";
     save.keyEquivalent = @"\r";
+    _window.defaultButtonCell = (NSButtonCell *)save.cell;
     NSStackView *footer = line(@[_status, cancel, save], cardWidth);
     NSStackView *stack = column([NSStackView new], @[header, correction, keyboards, footer], theme::cardGap);
     stack.edgeInsets = NSEdgeInsetsMake(12, theme::margin, 20, theme::margin);

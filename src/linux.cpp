@@ -727,12 +727,20 @@ class App {
                g_key_file_save_to_file(config, configPath.c_str(), nullptr);
     }
 
-    static bool loadOverride(Keyboard& result, const char* text) {
-        Strings ids;
-        gchar** parts = g_strsplit(text, ",", -1);
-        for (int i = 0; parts[i]; ++i) ids.emplace_back(g_strstrip(parts[i]));
-        g_strfreev(parts);
-        return result.compile(ids);
+    bool loadWayland(Keyboard& result, const char* text) const {
+        if (text && *text) {
+            Strings ids;
+            gchar** parts = g_strsplit(text, ",", -1);
+            for (int i = 0; parts[i]; ++i) ids.emplace_back(g_strstrip(parts[i]));
+            g_strfreev(parts);
+            return result.compile(ids);
+        }
+        auto ids = desktopSources();
+        if (ids.size() < 2 || !result.compile(ids)) {
+            result = {};
+            result.readLive(map, nullptr);
+        }
+        return result.layouts.size() >= 2;
     }
 
     void refresh() {
@@ -742,18 +750,10 @@ class App {
         if (x) {
             keyboard.readLive(map, x);
             bind();
-            updateOptions();
+            updateOptions(choices());
         } else {
             Text custom(g_key_file_get_string(config, "Wayland", "layouts", nullptr), g_free);
-            if (custom && *g_strstrip(custom.get())) {
-                if (!loadOverride(keyboard, custom.get())) keyboard = {};
-            } else {
-                auto ids = desktopSources();
-                if (ids.size() < 2 || !keyboard.compile(ids)) {
-                    keyboard = {};
-                    keyboard.readLive(map, nullptr);
-                }
-            }
+            if (!loadWayland(keyboard, custom.get())) keyboard = {};
         }
         showOrder();
     }
@@ -778,8 +778,7 @@ class App {
             message(x ? "Add at least two XKB layouts in your keyboard settings." : "Enter two or more valid XKB layouts and choose Save.");
     }
 
-    void updateOptions() {
-        const auto draft = choices();
+    void updateOptions(const Settings& draft) {
         const auto& choice = actions[draft.action];
         gtk_widget_set_visible(phraseRow, choice.mode == Mode::Phrase);
         gtk_widget_set_visible(instructions, choice.mode != Mode::Phrase);
@@ -791,8 +790,8 @@ class App {
         auto& app = *static_cast<App*>(data);
         if (app.restoring) return;
         if (app.x) {
-            app.updateOptions();
             const auto draft = app.choices();
+            app.updateOptions(draft);
             const auto& saved = app.current;
             if (draft.modifier == saved.modifier && draft.key == saved.key && draft.action == saved.action &&
                 draft.words == saved.words && draft.switchLayout == saved.switchLayout)
@@ -810,7 +809,7 @@ class App {
             gtk_combo_box_set_active(GTK_COMBO_BOX(action), current.action);
             gtk_spin_button_set_value(GTK_SPIN_BUTTON(phraseWords), current.words);
             gtk_switch_set_active(GTK_SWITCH(switchLayout), current.switchLayout);
-            updateOptions();
+            updateOptions(current);
         } else {
             Text ids(g_key_file_get_string(config, "Wayland", "layouts", nullptr), g_free);
             gtk_entry_set_text(GTK_ENTRY(overrideList), ids ? ids.get() : "");
@@ -840,7 +839,7 @@ class App {
             }
         } else {
             const char* ids = gtk_entry_get_text(GTK_ENTRY(overrideList));
-            if (*ids && !loadOverride(candidate, ids)) {
+            if (!loadWayland(candidate, ids)) {
                 message("Enter two or more valid XKB layouts.");
                 gtk_widget_grab_focus(overrideList);
                 return;
@@ -854,12 +853,8 @@ class App {
             return;
         }
         if (!x) {
-            if (candidate.layouts.empty()) refresh();
-            else {
-                keyboard = std::move(candidate);
-                showOrder();
-            }
-            if (keyboard.layouts.size() < 2) return;
+            keyboard = std::move(candidate);
+            showOrder();
         }
         message("Ready");
         gtk_widget_hide(window);
@@ -1068,7 +1063,6 @@ public:
             return TRUE;
         }), this);
         gtk_widget_show_all(body);
-        gtk_widget_grab_focus(x ? modifier : overrideList);
         gtk_widget_realize(window);
         refresh();
         g_signal_connect(map, "keys-changed", G_CALLBACK(+[](GdkKeymap*, gpointer data) {
@@ -1076,7 +1070,10 @@ public:
         }), this);
     }
 
-    void present() { gtk_window_present(GTK_WINDOW(window)); }
+    void present() {
+        if (!gtk_widget_get_visible(window)) gtk_widget_grab_focus(x ? modifier : overrideList);
+        gtk_window_present(GTK_WINDOW(window));
+    }
 
     int command(GApplicationCommandLine* command) {
         auto* flags = g_application_command_line_get_options_dict(command);

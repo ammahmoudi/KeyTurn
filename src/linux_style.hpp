@@ -29,7 +29,8 @@ inline void installStyle(GtkWidget* window) {
             background: @kt_canvas; color: @kt_text; box-shadow: none; border: 0; text-shadow: none;
         }
         .keyturn headerbar { min-height: 32px; padding: 0 6px; }
-        .keyturn headerbar button { color: @kt_text; }
+        .keyturn headerbar button { color: @kt_text; background: transparent; box-shadow: none; border-color: transparent; }
+        .keyturn headerbar button:hover, .keyturn headerbar button:checked { background: @kt_line; }
         .keyturn .kt-title { font-size: 1.7em; font-weight: 600; }
         .keyturn .kt-label { font-weight: 600; }
         .keyturn .kt-secondary { color: @kt_muted; }
@@ -47,7 +48,7 @@ inline void installStyle(GtkWidget* window) {
         .keyturn .kt-body button:disabled { color: @kt_muted; background: @kt_canvas; }
         .keyturn .kt-body button.kt-flat { background: transparent; border-color: transparent; padding: 0; }
         .keyturn .kt-body button.kt-flat:hover { background: @kt_line; }
-        .keyturn .kt-body button.kt-link { color: @kt_blue; }
+        .keyturn .kt-body button.kt-link { color: @kt_blue; padding: 0 8px; }
         .keyturn .kt-body button.kt-save, .keyturn switch:checked {
             background: @kt_blue; color: white; border-color: @kt_blue;
         }
@@ -57,8 +58,15 @@ inline void installStyle(GtkWidget* window) {
         .keyturn .kt-body spinbutton button, .keyturn .kt-body spinbutton entry {
             min-width: 22px; border: 0; padding: 0 5px;
         }
-        .keyturn switch { min-height: 20px; min-width: 40px; border-radius: 12px; }
-        .keyturn switch slider { min-width: 18px; min-height: 18px; border-radius: 10px; }
+        .keyturn switch {
+            min-height: 20px; min-width: 40px; border-radius: 12px; background: @kt_canvas;
+            border: 1px solid @kt_muted; box-shadow: none;
+        }
+        .keyturn switch slider {
+            min-width: 16px; min-height: 16px; margin: 2px; border-radius: 10px;
+            border: 0; background: @kt_muted; box-shadow: none;
+        }
+        .keyturn switch:checked slider { background: @kt_card; }
     )css", theme::canvas, theme::card, theme::ink, theme::secondary, theme::accent, theme::edge, theme::field);
     gtk_css_provider_load_from_data(provider, css, -1, nullptr);
     g_free(css);
