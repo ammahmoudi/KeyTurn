@@ -203,8 +203,16 @@ void save(HWND hwnd) {
 void initialize(HWND hwnd) {
     style.refresh(hwnd);
     style.fonts(hwnd);
-    SetDlgItemTextW(hwnd, IDC_CREDITS,
-        L"Created by <a href=\"" KEYTURN_WEBSITE L"\">" KEYTURN_AUTHOR L"</a>");
+    HWND tips = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    for (int id : {IDC_WEBSITE, IDC_GITHUB}) {
+        TOOLINFOW tool{sizeof(tool)};
+        tool.hwnd = hwnd;
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.uId = reinterpret_cast<UINT_PTR>(GetDlgItem(hwnd, id));
+        tool.lpszText = const_cast<LPWSTR>(id == IDC_WEBSITE ? L"" KEYTURN_AUTHOR L" · mamood.ir" : L"KeyTurn on GitHub");
+        SendMessageW(tips, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+    }
     for (auto label : labels) ComboBox_AddString(GetDlgItem(hwnd, IDC_MODIFIERS), label);
     SendDlgItemMessageW(hwnd, IDC_KEY, CB_SETMINVISIBLE, 8, 0);
     SendDlgItemMessageW(hwnd, IDC_WORD_LIMIT, CB_SETMINVISIBLE, 8, 0);
@@ -251,6 +259,14 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         initialize(hwnd);
         if (!l || !binding) showSettings(hwnd);
         return TRUE;
+    case WM_NCHITTEST: {
+        POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        ScreenToClient(hwnd, &point);
+        if (!style.inHeader(hwnd, point)) return FALSE;
+        SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, HTCAPTION);
+        return TRUE;
+    }
+    case WM_THEMECHANGED:
     case WM_SETTINGCHANGE:
         style.refresh(hwnd);
         return FALSE;
@@ -273,9 +289,9 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     case WM_NOTIFY: {
         const auto* header = reinterpret_cast<const NMHDR*>(l);
         if (header->code == NM_CUSTOMDRAW) return style.paint(hwnd, msg, w, l, statusError);
-        if ((header->idFrom != IDC_CREDITS && header->idFrom != IDC_MANAGE) ||
-            (header->code != NM_CLICK && header->code != NM_RETURN)) return FALSE;
-        openLink(hwnd, header->idFrom == IDC_MANAGE ? L"ms-settings:regionlanguage" : L"" KEYTURN_WEBSITE);
+        if (header->idFrom != IDC_MANAGE || (header->code != NM_CLICK && header->code != NM_RETURN))
+            return FALSE;
+        openLink(hwnd, L"ms-settings:regionlanguage");
         return TRUE;
     }
     case WM_COMMAND:
@@ -289,6 +305,7 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
         case IDC_SWITCH_LAYOUT: case IDC_STARTUP:
             if (HIWORD(w) == BN_CLICKED) feedback(hwnd);
             break;
+        case IDC_WEBSITE: openLink(hwnd, L"" KEYTURN_WEBSITE); break;
         case IDC_GITHUB: openLink(hwnd, L"" KEYTURN_REPOSITORY); break;
         case IDOK: save(hwnd); break;
         case IDCANCEL: ShowWindow(hwnd, SW_HIDE); break;

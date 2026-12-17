@@ -286,6 +286,8 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 438, 320)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:YES];
     _window.title = @"KeyTurn Settings";
+    _window.titlebarAppearsTransparent = YES;
+    _window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
     _window.releasedWhenClosed = NO;
     _modifierPicker = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     [_modifierPicker addItemsWithTitles:@[@"Control + Option", @"Control + Shift", @"Command + Option",
@@ -347,15 +349,11 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSBox *divider = [NSBox new];
     divider.boxType = NSBoxSeparator;
     [divider.widthAnchor constraintEqualToConstant:390].active = YES;
-    NSTextField *credits = [NSTextField labelWithString:@""];
-    credits.selectable = YES;
-    credits.allowsEditingTextAttributes = YES;
-    NSMutableAttributedString *byline = [[NSMutableAttributedString alloc]
-        initWithString:@"Created by " KEYTURN_AUTHOR
-        attributes:@{NSFontAttributeName: [NSFont systemFontOfSize:12],
-                     NSForegroundColorAttributeName: NSColor.secondaryLabelColor}];
-    [byline addAttribute:NSLinkAttributeName value:@KEYTURN_WEBSITE range:[byline.string rangeOfString:@KEYTURN_AUTHOR]];
-    credits.attributedStringValue = byline;
+    NSImage *person = [NSImage imageWithSystemSymbolName:@"person.crop.circle"
+                               accessibilityDescription:@"Creator website"];
+    NSButton *website = [NSButton buttonWithImage:person target:self action:@selector(openWebsite:)];
+    website.bordered = NO;
+    website.toolTip = website.accessibilityLabel = @KEYTURN_AUTHOR " · mamood.ir";
     NSTextField *release = [NSTextField labelWithString:@KEYTURN_RELEASE];
     release.font = [NSFont systemFontOfSize:12];
     release.textColor = NSColor.secondaryLabelColor;
@@ -365,13 +363,18 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     NSButton *repo = [NSButton buttonWithImage:mark target:self action:@selector(openRepository:)];
     repo.bordered = NO;
     repo.toolTip = repo.accessibilityLabel = @"KeyTurn on GitHub";
-    NSStackView *header = row(@[credits, [NSView new], release, repo]);
-    [header.widthAnchor constraintEqualToConstant:390].active = YES;
+    NSStackView *header = row(@[release, website, repo]);
+    header.edgeInsets = NSEdgeInsetsMake(0, 4, 0, 12);
+    [header setFrameSize:header.fittingSize];
+    NSTitlebarAccessoryViewController *links = [NSTitlebarAccessoryViewController new];
+    links.layoutAttribute = NSLayoutAttributeRight;
+    links.view = header;
+    [_window addTitlebarAccessoryViewController:links];
     _status = paragraph();
     NSButton *done = [NSButton buttonWithTitle:@"Done" target:_window action:@selector(performClose:)];
     done.keyEquivalent = @"\r";
     NSStackView *stack = [NSStackView stackViewWithViews:@[
-        header, row(@[shortcut, _modifierPicker, _letterPicker]), hint, row(@[action, _actionPicker, _wordLimit]),
+        row(@[shortcut, _modifierPicker, _letterPicker]), hint, row(@[action, _actionPicker, _wordLimit]),
         _instructions, _permission,
         row(@[layouts, keyboard]), _layoutNames, switchLayout, divider, _status, done]];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
@@ -407,6 +410,10 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
             @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
     }
     [self refreshSettings];
+}
+
+- (void)openWebsite:(id)sender {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@KEYTURN_WEBSITE]];
 }
 
 - (void)openRepository:(id)sender {

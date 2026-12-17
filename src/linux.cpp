@@ -882,8 +882,16 @@ public:
         gtk_container_add(GTK_CONTAINER(window), body);
         auto* heading = label(nullptr);
         gtk_label_set_markup(GTK_LABEL(heading), "<big><b>Keyboard layouts</b></big>");
-        auto* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-        gtk_box_pack_start(GTK_BOX(header), heading, TRUE, TRUE, 0);
+        auto* header = gtk_header_bar_new();
+        gtk_header_bar_set_title(GTK_HEADER_BAR(header), "KeyTurn");
+        gtk_header_bar_set_subtitle(GTK_HEADER_BAR(header), KEYTURN_RELEASE);
+        gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(header), TRUE);
+        gtk_window_set_titlebar(GTK_WINDOW(window), header);
+        auto* website = gtk_link_button_new_with_label(KEYTURN_WEBSITE, "");
+        gtk_button_set_image(GTK_BUTTON(website), gtk_image_new_from_icon_name("avatar-default-symbolic", GTK_ICON_SIZE_BUTTON));
+        gtk_button_set_always_show_image(GTK_BUTTON(website), TRUE);
+        gtk_widget_set_tooltip_text(website, KEYTURN_AUTHOR " · mamood.ir");
+        atk_object_set_name(gtk_widget_get_accessible(website), "Creator website: " KEYTURN_AUTHOR);
         auto* repo = gtk_link_button_new_with_label(KEYTURN_REPOSITORY, "");
         Object<GInputStream> stream(g_memory_input_stream_new_from_data(githubMark, sizeof(githubMark), nullptr));
         Object<GdkPixbuf> mark(gdk_pixbuf_new_from_stream_at_scale(stream.get(), 20, 20, TRUE, nullptr, nullptr));
@@ -891,13 +899,10 @@ public:
         gtk_button_set_always_show_image(GTK_BUTTON(repo), TRUE);
         gtk_widget_set_tooltip_text(repo, "KeyTurn on GitHub");
         atk_object_set_name(gtk_widget_get_accessible(repo), "KeyTurn on GitHub");
-        gtk_box_pack_end(GTK_BOX(header), repo, FALSE, FALSE, 0);
-        gtk_box_pack_end(GTK_BOX(header), label(KEYTURN_RELEASE), FALSE, FALSE, 0);
-        gtk_container_add(GTK_CONTAINER(body), header);
-        auto* credits = label(nullptr);
-        gtk_label_set_markup(GTK_LABEL(credits),
-            "Created by <a href=\"" KEYTURN_WEBSITE "\">" KEYTURN_AUTHOR "</a>");
-        gtk_container_add(GTK_CONTAINER(body), credits);
+        gtk_header_bar_pack_end(GTK_HEADER_BAR(header), repo);
+        gtk_header_bar_pack_end(GTK_HEADER_BAR(header), website);
+        gtk_widget_show_all(header);
+        gtk_container_add(GTK_CONTAINER(body), heading);
         layouts = label(nullptr);
         gtk_container_add(GTK_CONTAINER(body), layouts);
         gtk_container_add(GTK_CONTAINER(body), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));

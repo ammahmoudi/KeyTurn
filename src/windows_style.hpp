@@ -43,14 +43,10 @@ class SettingsStyle {
         RECT frame;
         GetClientRect(window, &frame);
         FillRect(dc, &frame, brush(dc, canvas));
-        const RECT logo = units(window, {16, 13, 37, 34});
-        const int size = logo.right - logo.left;
-        const auto image = reinterpret_cast<HICON>(SendMessageW(window, WM_GETICON, ICON_BIG, 0));
-        DrawIconEx(dc, logo.left, logo.top, image, size, size, 0, nullptr, DI_NORMAL);
         const int diameter = units(window, {0, 0, 10, 0}).right;
-        rounded(dc, units(window, {14, 43, 298, 125}), diameter, card, edge);
-        rounded(dc, units(window, {14, 131, 298, 232}), diameter, card, edge);
-        for (int y : {73, 176, 204}) {
+        rounded(dc, units(window, {14, 33, 298, 115}), diameter, card, edge);
+        rounded(dc, units(window, {14, 121, 298, 222}), diameter, card, edge);
+        for (int y : {63, 166, 194}) {
             RECT line = units(window, {26, y, 286, y});
             ++line.bottom;
             FillRect(dc, &line, brush(dc, edge));
@@ -62,11 +58,11 @@ class SettingsStyle {
             RECT r = units(window, {24, y - 8, 39, y + 8});
             DrawTextW(dc, glyph, 1, &r, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
         };
-        icon(58, L"\uE765"); // Keyboard
-        icon(89, L"\uE70F"); // Edit
-        icon(146, L"\uE774"); // Language
-        icon(190, L"\uE8AB"); // Switch
-        icon(218, L"\uE7E8"); // Power
+        icon(48, L"\uE765"); // Keyboard
+        icon(79, L"\uE70F"); // Edit
+        icon(136, L"\uE774"); // Language
+        icon(180, L"\uE8AB"); // Switch
+        icon(208, L"\uE7E8"); // Power
         RestoreDC(dc, saved);
     }
 
@@ -233,12 +229,20 @@ class SettingsStyle {
         const bool focus = (draw.uItemState & CDIS_FOCUS) != 0 &&
             !(SendMessageW(control, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
         const auto scale = [dpi = GetDpiForWindow(control)](int value) { return MulDiv(value, dpi, 96); };
-        if (draw.hdr.idFrom == IDC_GITHUB) {
+        if (draw.hdr.idFrom == IDC_WEBSITE || draw.hdr.idFrom == IDC_GITHUB) {
             FillRect(dc, &draw.rc, brush(dc, canvas));
             if (hot || down) rounded(dc, draw.rc, scale(10), down ? edge : RGB(228, 235, 246), edge);
-            const int size = scale(20);
-            DrawIconEx(dc, (draw.rc.right - size) / 2, (draw.rc.bottom - size) / 2,
-                       github, size, size, 0, nullptr, DI_NORMAL);
+            if (draw.hdr.idFrom == IDC_WEBSITE) {
+                RECT box = draw.rc;
+                SelectObject(dc, icons);
+                SetTextColor(dc, ink);
+                SetBkMode(dc, TRANSPARENT);
+                DrawTextW(dc, L"\uE77B", 1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                const int size = scale(20);
+                DrawIconEx(dc, (draw.rc.right - size) / 2, (draw.rc.bottom - size) / 2,
+                           github, size, size, 0, nullptr, DI_NORMAL);
+            }
             if (focus) DrawFocusRect(dc, &draw.rc);
             RestoreDC(dc, saved);
             return;
@@ -277,10 +281,21 @@ class SettingsStyle {
     }
 
 public:
+    static bool inHeader(HWND window, POINT point) {
+        const auto drag = units(window, {0, 0, 246, 33});
+        return PtInRect(&drag, point) != FALSE;
+    }
+
     void refresh(HWND window) {
         HIGHCONTRASTW contrast{sizeof(contrast)};
         SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0);
         highContrast = (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
+        // Windows 11 can blend the standard caption into the settings surface.
+        // Earlier versions retain the system caption and all non-client controls.
+        const COLORREF caption = highContrast ? DWMWA_COLOR_DEFAULT : canvas;
+        const COLORREF text = highContrast ? DWMWA_COLOR_DEFAULT : ink;
+        DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
+        DwmSetWindowAttribute(window, DWMWA_TEXT_COLOR, &text, sizeof(text));
         InvalidateRect(window, nullptr, TRUE);
     }
 
@@ -345,7 +360,7 @@ public:
         if (msg == WM_CTLCOLORSTATIC) {
             const int id = GetDlgCtrlID(reinterpret_cast<HWND>(l));
             const HDC dc = reinterpret_cast<HDC>(w);
-            const bool outer = id == IDC_HEADING || id == IDC_VERSION || id == IDC_CREDITS || id == IDC_STATUS;
+            const bool outer = id == IDC_HEADING || id == IDC_VERSION || id == IDC_STATUS;
             const COLORREF fill = outer ? canvas : card;
             SetBkColor(dc, fill);
             SetTextColor(dc, id == IDC_STATUS && error ? RGB(169, 34, 38) :
@@ -355,7 +370,7 @@ public:
         if (msg == WM_NOTIFY) {
             const auto* header = reinterpret_cast<const NMHDR*>(l);
             if (header->code == NM_CUSTOMDRAW && (header->idFrom == IDC_SWITCH_LAYOUT ||
-                header->idFrom == IDC_STARTUP || header->idFrom == IDC_GITHUB ||
+                header->idFrom == IDC_STARTUP || header->idFrom == IDC_WEBSITE || header->idFrom == IDC_GITHUB ||
                 header->idFrom == IDOK || header->idFrom == IDCANCEL)) {
                 const auto& draw = *reinterpret_cast<const NMCUSTOMDRAW*>(l);
                 if (draw.dwDrawStage != CDDS_PREPAINT) return FALSE;
