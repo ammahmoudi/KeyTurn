@@ -34,6 +34,7 @@ struct Settings {
     DWORD modifier = 0;
     DWORD key = 'K' - 'A';
     Mode mode = Mode::Word;
+    DWORD switchLayout = 1;
     UINT vk() const { return key < 26 ? 'A' + key : VK_F1 + key - 26; }
 };
 Settings current;
@@ -87,6 +88,7 @@ void showSettings(HWND hwnd) {
     ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_KEY), current.key);
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(actions)); ++i)
         if (actions[i].mode == current.mode) ComboBox_SetCurSel(GetDlgItem(hwnd, IDC_MODE), i);
+    CheckDlgButton(hwnd, IDC_SWITCH_LAYOUT, current.switchLayout ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd, IDC_STARTUP, startEnabled() ? BST_CHECKED : BST_UNCHECKED);
     updateHint(hwnd);
     SetDlgItemTextW(hwnd, IDC_LAYOUTS, keyturn::layoutNames().c_str());
@@ -105,6 +107,7 @@ void save(HWND hwnd) {
     choice.modifier = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODIFIERS));
     choice.key = ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_KEY));
     choice.mode = actions[ComboBox_GetCurSel(GetDlgItem(hwnd, IDC_MODE))].mode;
+    choice.switchLayout = IsDlgButtonChecked(hwnd, IDC_SWITCH_LAYOUT) == BST_CHECKED;
     const bool changed = !binding || current.modifier != choice.modifier || current.key != choice.key;
     const int next = binding == 1 ? 2 : 1;
     if (changed && !bind(hwnd, choice, next)) {
@@ -146,9 +149,12 @@ void initialize(HWND hwnd) {
     for (const auto& action : actions) ComboBox_AddString(GetDlgItem(hwnd, IDC_MODE), action.label);
     DWORD size = sizeof(current);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, L"Settings", RRF_RT_REG_BINARY, nullptr, &current, &size) ||
-        size != sizeof(current) || current.modifier >= ARRAYSIZE(modifiers) || current.key >= 37 ||
+        (size != sizeof(current) && size != offsetof(Settings, switchLayout)) ||
+        current.modifier >= ARRAYSIZE(modifiers) || current.key >= 37 ||
         static_cast<unsigned>(current.mode) >= ARRAYSIZE(actions))
         current = Settings{};
+    else if (size == offsetof(Settings, switchLayout))
+        current.switchLayout = 1; // Older settings always switched layouts.
     if (bind(hwnd, current, 1)) binding = 1;
 }
 
@@ -203,7 +209,8 @@ INT_PTR CALLBACK dialog(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
                  GetAsyncKeyState(current.vk())) & 0x8000) return TRUE;
             KillTimer(hwnd, 1);
             if (focus == keyturn::focusedControl(target)) {
-                if (auto error = keyturn::correct(hwnd, target, focus, current.mode)) notify(error);
+                if (auto error = keyturn::correct(hwnd, target, focus, current.mode, current.switchLayout != 0))
+                    notify(error);
             }
         } else KillTimer(hwnd, 1);
         target = nullptr;

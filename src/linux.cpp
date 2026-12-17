@@ -307,7 +307,7 @@ class App {
     GtkClipboard* clipboard = nullptr;
     GtkWidget *window = nullptr, *layouts = nullptr, *status = nullptr, *instructions = nullptr;
     GtkWidget *modifier = nullptr, *letter = nullptr, *action = nullptr, *overrideList = nullptr;
-    GtkWidget *source = nullptr, *options = nullptr;
+    GtkWidget *source = nullptr, *options = nullptr, *switchLayout = nullptr;
     GKeyFile* config = g_key_file_new();
     std::string configPath = std::string(g_get_user_config_dir()) + "/keyturn/settings.ini";
     Keyboard keyboard;
@@ -578,8 +578,9 @@ class App {
         std::string report = keyboard.names[result.source] + " → " + keyboard.names[result.target];
         if (!changed) report += " · Text unchanged";
         else report += selection ? " · Paste sent" : " · Ready to paste";
-        if (x && (!XkbLockGroup(x, XkbUseCoreKbd, result.target) ||
-                  XkbGetState(x, XkbUseCoreKbd, &state) != Success || state.group != result.target))
+        if (x && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(switchLayout)) &&
+            (!XkbLockGroup(x, XkbUseCoreKbd, result.target) ||
+             XkbGetState(x, XkbUseCoreKbd, &state) != Success || state.group != result.target))
             report += " · Layout switch failed";
         if (selection && changed) {
             message(report);
@@ -659,6 +660,7 @@ class App {
         if (x) {
             g_key_file_set_integer(config, "X11", "key", gtk_combo_box_get_active(GTK_COMBO_BOX(letter)) + 'A');
             g_key_file_set_integer(config, "X11", "modifiers", gtk_combo_box_get_active(GTK_COMBO_BOX(modifier)));
+            g_key_file_set_boolean(config, "X11", "switchLayout", gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(switchLayout)));
             if (canSimulate) {
                 g_key_file_set_integer(config, "X11", "mode", int(currentAction().mode));
                 g_key_file_remove_key(config, "X11", "clipboard", nullptr);
@@ -766,6 +768,12 @@ class App {
             gtk_box_pack_start(GTK_BOX(actionRow), actionTitle, TRUE, TRUE, 0);
             gtk_container_add(GTK_CONTAINER(actionRow), action);
             gtk_container_add(GTK_CONTAINER(options), actionRow);
+            switchLayout = gtk_check_button_new_with_mnemonic("Switch _keyboard layout after correction");
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(switchLayout),
+                !g_key_file_has_key(config, "X11", "switchLayout", nullptr) ||
+                g_key_file_get_boolean(config, "X11", "switchLayout", nullptr));
+            gtk_container_add(GTK_CONTAINER(options), switchLayout);
+            g_signal_connect(switchLayout, "toggled", G_CALLBACK(changed), this);
             if (!canSimulate) gtk_container_add(GTK_CONTAINER(options), label("Automatic replacement needs XTEST and XFixes."));
             g_signal_connect(modifier, "changed", G_CALLBACK(changed), this);
             g_signal_connect(letter, "changed", G_CALLBACK(changed), this);

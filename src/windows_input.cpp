@@ -276,7 +276,7 @@ HWND focusedControl(HWND window) {
     return info.hwndFocus;
 }
 
-const wchar_t* correct(HWND owner, HWND window, HWND focus, Mode mode) {
+const wchar_t* correct(HWND owner, HWND window, HWND focus, Mode mode, bool switchLayout) {
     const bool clipboardOnly = mode == Mode::Clipboard;
     if (!window || (!clipboardOnly && (!focus || window == owner))) return noText;
     const auto handles = keyboards();
@@ -298,8 +298,9 @@ const wchar_t* correct(HWND owner, HWND window, HWND focus, Mode mode) {
     const auto error = !clipboardOnly && !_wcsicmp(control, L"Edit")
         ? editSelection(window, focus, maps, active, target, mode)
         : viaClipboard(owner, window, focus, mode, maps, active, target);
-    if (!error && sameFocus(window, focus))
-        PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(handles[target]));
+    if (!error && switchLayout && sameFocus(window, focus) &&
+        !PostMessageW(window, WM_INPUTLANGCHANGEREQUEST, 0, reinterpret_cast<LPARAM>(handles[target])))
+        return L"Could not switch the keyboard layout.";
     return error;
 }
 } // namespace keyturn

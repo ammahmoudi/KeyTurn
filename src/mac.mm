@@ -248,7 +248,8 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
             [defaults setInteger:static_cast<NSInteger>(keyturn::Mode::Clipboard) forKey:@"mode"];
         [defaults removeObjectForKey:@"clipboardOnly"];
     }
-    [defaults registerDefaults:@{@"letter": @10, @"mode": @(static_cast<NSInteger>(keyturn::Mode::Word))}];
+    [defaults registerDefaults:@{@"letter": @10, @"mode": @(static_cast<NSInteger>(keyturn::Mode::Word)),
+                                 @"switchLayout": @YES}];
     _modifier = [defaults integerForKey:@"modifier"];
     _letter = [defaults integerForKey:@"letter"];
     if (static_cast<size_t>(_modifier) >= std::size(modifiers)) _modifier = 0;
@@ -307,6 +308,10 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     layouts.font = [NSFont boldSystemFontOfSize:13];
     NSButton *keyboard = [NSButton buttonWithTitle:@"Keyboard Settings…" target:self action:@selector(openKeyboard:)];
     _layoutNames = paragraph();
+    NSButton *switchLayout = [NSButton checkboxWithTitle:@"Switch keyboard layout after correction"
+        target:self action:@selector(changeSwitchLayout:)];
+    switchLayout.state = [NSUserDefaults.standardUserDefaults boolForKey:@"switchLayout"]
+        ? NSControlStateValueOn : NSControlStateValueOff;
     NSBox *divider = [NSBox new];
     divider.boxType = NSBoxSeparator;
     [divider.widthAnchor constraintEqualToConstant:390].active = YES;
@@ -315,7 +320,7 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
     done.keyEquivalent = @"\r";
     NSStackView *stack = [NSStackView stackViewWithViews:@[
         row(@[shortcut, _modifierPicker, _letterPicker]), hint, row(@[action, _actionPicker]), _instructions, _permission,
-        row(@[layouts, keyboard]), _layoutNames, divider, _status, done]];
+        row(@[layouts, keyboard]), _layoutNames, switchLayout, divider, _status, done]];
     stack.orientation = NSUserInterfaceLayoutOrientationVertical;
     stack.alignment = NSLayoutAttributeLeading;
     stack.spacing = 10;
@@ -353,6 +358,11 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
 
 - (void)openKeyboard:(id)sender {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.keyboard"]];
+}
+
+- (void)changeSwitchLayout:(NSButton *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:@"switchLayout"];
+    [self setStatus:nil];
 }
 
 - (void)changeMode:(id)sender {
@@ -651,8 +661,9 @@ static OSStatus handleHotKey(EventHandlerCallRef, EventRef event, void *context)
 - (void)switchTo:(size_t)target changed:(BOOL)changed {
     id source = _sources[target];
     NSString *message;
-    if (_reloadPending || _pid != NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier ||
-        [self activeLayout] != _active || TISSelectInputSource((__bridge TISInputSourceRef)source) != noErr) {
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"switchLayout"] &&
+        (_reloadPending || _pid != NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier ||
+         [self activeLayout] != _active || TISSelectInputSource((__bridge TISInputSourceRef)source) != noErr)) {
         message = @"Could not switch the keyboard layout.";
     } else {
         NSString *action = !changed ? @"Text unchanged" : (_manual ? @"Ready to paste" : @"Paste sent");

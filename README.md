@@ -4,7 +4,9 @@ Fix text typed with the wrong keyboard layout, without retyping or translating i
 
 1. Enable at least two keyboard layouts in your system settings. Launch KeyTurn.
 2. Leave the cursor just after the mistyped word, or select exactly what you want to change. Press and release **Ctrl + Alt + K** (**Control + Option + K** on macOS).
-3. KeyTurn remaps the physical keys to the next layout and requests the corresponding input switch. To keep cycling, leave the cursor after the word or reselect the result. Use your editor’s Undo to revert an edit.
+3. KeyTurn remaps the physical keys to the next layout. To keep cycling, leave the cursor after the word or reselect the result. Use your editor’s Undo to revert an edit.
+
+**Switch keyboard layout after correction** is on by default on Windows, macOS and Linux/X11. KeyTurn requests the corrected layout so you can keep typing in it. Turn it off to fix the text without changing your active keyboard. On Wayland, switch layouts manually.
 
 ## Choose an action
 
